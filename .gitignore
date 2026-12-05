@@ -1,0 +1,6 @@
+/target
+*.log
+/dist
+res/pdfkitforge.ico
+# Downloaded by scripts/fetch-pdfium.ps1 (not committed).
+third_party/pdfium/pdfium.dll
