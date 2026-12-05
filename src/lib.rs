@@ -1,10 +1,13 @@
-//! PDFKitForge: view, organise, annotate, fill, sign, protect, compress,
-//! convert and OCR PDF files, offline.
-//!
-//! The logic lives in this library so that it can be unit-tested; `main.rs`
-//! only parses the command line.
+//! PDFKitForge: a PDF viewer and toolkit for Windows.
+
+pub mod context_menu;
 pub mod demo;
+pub mod engine;
+pub mod handoff;
 pub mod pdf;
 pub mod pdfium;
 pub mod settings;
 pub mod sys;
+pub mod cli;
+pub mod selftest;
+pub mod ui;

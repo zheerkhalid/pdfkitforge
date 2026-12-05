@@ -43,6 +43,10 @@ pub struct LineBox {
     pub baseline: f32,
     pub x: f32,
     pub width: f32,
+    /// Left-to-right lines only: each word with the spaces after it, and
+    /// the x where its letters start and end within the line, so search
+    /// boxes match the drawn letters.
+    pub words: Vec<(String, f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -211,6 +215,8 @@ struct Run {
     text: String,
     font: usize,
     rtl: bool,
+    /// Byte offset of the run in its line.
+    start: usize,
 }
 
 fn pick_font(faces: &[Option<rustybuzz::Face<'_>>], c: char) -> Option<usize> {
@@ -244,6 +250,7 @@ pub fn layout(text: &str, size: f32, style: Style, align: Align) -> Outline {
         width: f32,
         rtl: bool,
         text: String,
+        words: Vec<(String, f32, f32)>,
     }
     let mut laid = Vec::new();
     for (li, line) in text.split('\n').enumerate() {
@@ -252,6 +259,9 @@ pub fn layout(text: &str, size: f32, style: Style, align: Align) -> Outline {
         let mut segs = Vec::new();
         let mut x = 0.0f32;
         let mut rtl_para = false;
+        let mut any_rtl = false;
+        // x where each character (by byte offset) starts.
+        let mut char_x: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
         if !line.is_empty() {
             let bidi = BidiInfo::new(line, None);
             for para in &bidi.paragraphs {
@@ -259,10 +269,11 @@ pub fn layout(text: &str, size: f32, style: Style, align: Align) -> Outline {
                 let (levels, runs) = bidi.visual_runs(para, para.range.clone());
                 for range in runs {
                     let rtl = levels[range.start].is_rtl();
+                    any_rtl |= rtl;
                     // Split the directional run by font, in logical order.
                     let mut pieces: Vec<Run> = Vec::new();
                     let mut prev_font = None;
-                    for c in line[range.clone()].chars() {
+                    for (ci, c) in line[range.clone()].char_indices() {
                         let font = if c.is_whitespace() || c.is_control() {
                             prev_font.or_else(|| pick_font(&faces, c))
                         } else {
@@ -277,7 +288,7 @@ pub fn layout(text: &str, size: f32, style: Style, align: Align) -> Outline {
                         };
                         match pieces.last_mut() {
                             Some(p) if p.font == font => p.text.push(c),
-                            _ => pieces.push(Run { text: c.to_string(), font, rtl }),
+                            _ => pieces.push(Run { text: c.to_string(), font, rtl, start: range.start + ci }),
                         }
                         prev_font = Some(font);
                     }
@@ -297,6 +308,7 @@ pub fn layout(text: &str, size: f32, style: Style, align: Align) -> Outline {
                         buf.guess_segment_properties();
                         let shaped = rustybuzz::shape(face, &[], buf);
                         for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                            char_x.entry(p.start + info.cluster as usize).or_insert(x);
                             let gx = x + pos.x_offset as f32 * fscale;
                             let gy = baseline + pos.y_offset as f32 * fscale;
                             let mut pen = Pen { out: &mut segs, scale: fscale, dx: gx, dy: gy, last: (gx, gy) };
@@ -307,7 +319,30 @@ pub fn layout(text: &str, size: f32, style: Style, align: Align) -> Outline {
                 }
             }
         }
-        laid.push(LaidLine { segs, width: x, rtl: rtl_para, text: line.to_string() });
+        let mut words = Vec::new();
+        if !any_rtl && !rtl_para {
+            // Words with their trailing spaces, in reading order.
+            let mut starts = Vec::new();
+            let mut prev_space = true;
+            for (bi, c) in line.char_indices() {
+                if !c.is_whitespace() && prev_space {
+                    starts.push(bi);
+                }
+                prev_space = c.is_whitespace();
+            }
+            let x_at = |b: usize| -> f32 {
+                // The nearest character start at or before b (ligatures).
+                (0..=b).rev().find_map(|k| char_x.get(&k).copied()).unwrap_or(0.0)
+            };
+            for (k, &st) in starts.iter().enumerate() {
+                let end = starts.get(k + 1).copied().unwrap_or(line.len());
+                let w = &line[st..end];
+                let letters_end = st + w.trim_end().len();
+                let x1 = if letters_end < line.len() { x_at(letters_end) } else { x };
+                words.push((w.to_string(), x_at(st), x1));
+            }
+        }
+        laid.push(LaidLine { segs, width: x, rtl: rtl_para, text: line.to_string(), words });
     }
     let width = laid.iter().map(|l| l.width).fold(0.0, f32::max);
     for (li, l) in laid.into_iter().enumerate() {
@@ -322,7 +357,7 @@ pub fn layout(text: &str, size: f32, style: Style, align: Align) -> Outline {
             _ => 0.0,
         };
         let baseline = -asc - li as f32 * line_h;
-        out.lines.push(LineBox { text: l.text, baseline, x: shift, width: l.width });
+        out.lines.push(LineBox { text: l.text, baseline, x: shift, width: l.width, words: l.words });
         for s in l.segs {
             out.segs.push(match s {
                 Seg::M(x, y) => Seg::M(x + shift, y),

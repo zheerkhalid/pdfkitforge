@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Display of right-to-left scripts (Kurdish Sorani, Arabic, Persian, Urdu,
 //! Hebrew…).
 //!

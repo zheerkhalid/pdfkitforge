@@ -162,6 +162,28 @@ fn add_invisible_lines(
         if line.text.trim().is_empty() || line.width <= 0.0 {
             continue;
         }
+        if !line.words.is_empty() {
+            // One object per word, so the boxes follow the drawn letters.
+            for (word, x0, x1) in &line.words {
+                if x1 - x0 <= 0.0 {
+                    continue;
+                }
+                let mut obj = doc.new_text(&font, style.size, word)?;
+                obj.set_text_render_mode(crate::pdfium::ffi::TEXT_RENDER_INVISIBLE);
+                let natural = obj.bounds().map(|b| b.width()).unwrap_or(0.0);
+                // Trailing spaces have no ink; stretch by the letters only.
+                let ink = {
+                    let probe = doc.new_text(&font, style.size, word.trim_end())?;
+                    probe.bounds().map(|b| b.width()).unwrap_or(natural)
+                };
+                let _ = natural;
+                let sx = if ink > 0.1 { (x1 - x0) / ink } else { 1.0 };
+                let local = [sx, 0.0, 0.0, 1.0, line.x + x0, line.baseline];
+                obj.set_matrix(concat(local, m));
+                page.insert(obj);
+            }
+            continue;
+        }
         let mut obj = doc.new_text(&font, style.size, &textdraw::visual_order(&line.text))?;
         obj.set_text_render_mode(crate::pdfium::ffi::TEXT_RENDER_INVISIBLE);
         // Natural width of the invisible text, to stretch it over the outlines.

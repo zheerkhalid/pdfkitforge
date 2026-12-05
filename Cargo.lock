@@ -1768,6 +1768,7 @@ dependencies = [
  "flate2",
  "image",
  "lopdf",
+ "raw-window-handle",
  "rfd",
  "rustybuzz",
  "serde",

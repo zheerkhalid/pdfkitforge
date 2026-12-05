@@ -40,6 +40,7 @@ ttf-parser = "0.25"
 unicode-normalization = "0.1"
 # Text comparison.
 similar = "2"
+raw-window-handle = "0.6"
 sha2 = "0.10"
 aes = "0.8"
 

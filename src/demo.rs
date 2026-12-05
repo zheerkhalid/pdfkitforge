@@ -294,8 +294,45 @@ pub fn invoice_pdf() -> Result<Vec<u8>, String> {
     doc.save(false)
 }
 
+/// A revised copy of the report, for the compare demo: two figures
+/// changed (the old words are truly removed) and a sentence added.
+pub fn report_v2_pdf() -> Result<Vec<u8>, String> {
+    let original = report_pdf()?;
+    let changes = [(0usize, "18 percent", "21 percent"), (1, "two days", "one day")];
+    let mut marks = Vec::new();
+    {
+        let d = Document::open(original.clone(), "").map_err(|e| e.to_string())?;
+        for (page, old, _) in changes {
+            let pg = d.page(page)?;
+            let tp = pg.text()?;
+            let chars = tp.chars();
+            let opts = pdf::search::Options::default();
+            let prep = pdf::search::prepare(&chars, &opts);
+            let (a, b) = *pdf::search::find(&prep, old, &opts).first().ok_or("demo text missing")?;
+            let r = pdf::search::rects(&chars, a, b).into_iter().reduce(|x, y| x.union(&y)).ok_or("demo text missing")?;
+            let r = PdfRect::new(r.left - 1.0, r.bottom - 1.0, r.right + 2.5, r.top + 1.0);
+            marks.push((page, r));
+        }
+    }
+    let (bytes, _) = pdf::redact::redact(original, "", &marks, None)?;
+    let d = Document::open(bytes, "").map_err(|e| e.to_string())?;
+    let style = TextStyle { size: 12.5, color: INK, ..Default::default() };
+    for ((page, r), (_, _, new)) in marks.iter().zip(changes) {
+        let mut p = d.page(*page)?;
+        add_text(&d, &mut p, new, r.left, r.top + 1.5, &style, true)?;
+        p.generate_content()?;
+    }
+    {
+        let mut p = d.page(4)?;
+        add_text(&d, &mut p, "A fourth distributor joined in December.", 56.0, 480.0, &style, true)?;
+        p.generate_content()?;
+    }
+    d.save(false)
+}
+
 /// Writes the demo files into a fresh temporary folder and returns their paths.
 pub fn write_demo_files() -> Result<Vec<PathBuf>, String> {
+    let _g = crate::pdfium::lock();
     let dir = std::env::temp_dir().join(format!("PDFKitForge-demo-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let files: Vec<(&str, Vec<u8>)> = vec![
@@ -303,6 +340,7 @@ pub fn write_demo_files() -> Result<Vec<PathBuf>, String> {
         ("ڕاپۆرتی ساڵانە.pdf", kurdish_pdf()?),
         ("Invoice INV-2041.pdf", invoice_pdf()?),
         ("Application form.pdf", form_pdf_bytes("Application form", &["Full name", "Notes"])),
+        ("Annual Report 2026 (revised).pdf", report_v2_pdf()?),
     ];
     let mut out = Vec::new();
     for (name, bytes) in files {
@@ -344,5 +382,7 @@ mod tests {
         assert!(all_text(&k).contains("ڕاپۆرتی ساڵانەی ٢٠٢٦"), "{}", all_text(&k));
         let i = invoice_pdf().unwrap();
         assert!(all_text(&i).contains("4111-2222-3333-4444"));
+        let v2 = all_text(&report_v2_pdf().unwrap());
+        assert!(v2.contains("21 percent") && !v2.contains("18 percent"), "{v2}");
     }
 }
