@@ -77,7 +77,7 @@ fn open(path: &Path, password: &str) -> Result<Document, (i32, String)> {
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), (i32, String)> {
-    std::fs::write(path, bytes).map_err(|e| (1, format!("{}: {e}", path.display())))
+    crate::sys::write_atomic(path, bytes).map_err(|e| (1, format!("{}: {e}", path.display())))
 }
 
 fn same(a: &Path, b: &Path) -> bool {

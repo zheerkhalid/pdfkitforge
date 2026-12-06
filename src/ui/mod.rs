@@ -7,7 +7,7 @@ mod dialogs;
 mod doc;
 mod pages;
 mod theme;
-mod viewer;
+pub mod viewer;
 mod widgets;
 
 use eframe::egui;

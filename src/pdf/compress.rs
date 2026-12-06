@@ -251,6 +251,21 @@ fn recompress(doc: &mut LDoc, id: ObjectId, shown: (f32, f32), opts: &Options) -
     true
 }
 
+/// Whether compressed bytes open in PDFium with the same number of pages as
+/// the input, and every page loads. (The caller holds the PDFium lock.)
+fn output_is_sound(input: &[u8], output: &[u8]) -> bool {
+    use crate::pdfium::Document;
+    let Ok(out) = Document::open(output.to_vec(), "") else { return false };
+    let want = match Document::open(input.to_vec(), "") {
+        Ok(d) => d.page_count(),
+        Err(_) => match lowlevel::load(input) {
+            Ok(l) => l.get_pages().len(),
+            Err(_) => return false,
+        },
+    };
+    out.page_count() == want && (0..out.page_count()).all(|i| out.page(i).is_ok())
+}
+
 /// Compresses a PDF (unencrypted bytes).
 pub fn compress(bytes: &[u8], opts: &Options) -> Result<Outcome, String> {
     super::guarded("Compressing", || {
@@ -288,6 +303,9 @@ pub fn compress(bytes: &[u8], opts: &Options) -> Result<Outcome, String> {
         doc.delete_zero_length_streams();
         let out = lowlevel::write_compact(&mut doc)?;
         let before = bytes.len() as u64;
+        // Never hand back a file that does not open, or that lost pages: the
+        // original is kept instead.
+        let out = if output_is_sound(bytes, &out) { out } else { bytes.to_vec() };
         let (bytes_out, after) = if (out.len() as u64) < before {
             let n = out.len() as u64;
             (out, n)
@@ -365,5 +383,48 @@ mod tests {
         let out = compress(&input, &Preset::Strong.options()).unwrap();
         assert!(out.after <= out.before);
         assert!(all_text(&out.bytes).contains("Small"));
+    }
+
+    #[test]
+    fn broken_output_is_never_returned() {
+        let _g = lock();
+        let three = crate::pdf::testutil::text_pdf(&[&["A"], &["B"], &["C"]]);
+        let two = crate::pdf::testutil::text_pdf(&[&["A"], &["B"]]);
+        assert!(output_is_sound(&three, &three));
+        assert!(!output_is_sound(&three, &two), "a page went missing");
+        assert!(!output_is_sound(&three, &three[..40]), "does not open");
+        assert!(!output_is_sound(&three, b""));
+    }
+
+    /// Damaged files that PDFium repairs but lopdf reads differently must
+    /// never come out of compression with pages missing.
+    #[test]
+    fn damaged_input_never_loses_pages() {
+        let _g = lock();
+        let lines: Vec<String> = (0..40).map(|i| format!("Line {i} of padding text to make streams compressible")).collect();
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let good = crate::pdf::testutil::text_pdf(&[&refs, &refs, &refs]);
+        let text = String::from_utf8_lossy(&good).to_string();
+        let mut variants: Vec<Vec<u8>> = Vec::new();
+        // 1. A page object's cross-reference entry points at the wrong place.
+        let xref = text.find("xref\n").unwrap();
+        let entries: Vec<usize> = text[xref..].match_indices(" 00000 n").map(|(i, _)| xref + i - 10).collect();
+        for k in 3..entries.len() {
+            let mut v = good.clone();
+            v[entries[k]..entries[k] + 10].copy_from_slice(b"0000000009");
+            variants.push(v);
+        }
+        // 2. Truncated in the middle of the body, and the xref table gone.
+        variants.push(good[..xref].to_vec());
+        // 3. The page tree's Count is wrong.
+        variants.push(text.replace("/Count 3", "/Count 2").into_bytes());
+        let opts = Preset::Strong.options();
+        for (i, v) in variants.iter().enumerate() {
+            let Ok(want) = Document::open(v.clone(), "").map(|d| d.page_count()) else { continue };
+            if let Ok(out) = compress(v, &opts) {
+                let d = Document::open(out.bytes.clone(), "").unwrap_or_else(|e| panic!("variant {i}: output does not open: {e}"));
+                assert_eq!(d.page_count(), want, "variant {i}: pages lost");
+            }
+        }
     }
 }

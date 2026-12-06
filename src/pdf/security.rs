@@ -108,11 +108,14 @@ pub fn protect(bytes: &[u8], user: &str, owner: &str, allow: Allow) -> Result<Ve
         return Err("Set a password to open the file, or restrict something.".into());
     }
     let owner_pw = if owner.is_empty() {
-        if user.is_empty() {
-            // Nobody should be able to lift the restrictions without asking.
-            random_bytes(16).iter().map(|b| format!("{b:02x}")).collect::<String>()
-        } else {
+        if allow.everything() {
+            // Nothing is restricted; the open password may as well be both.
             user.to_string()
+        } else {
+            // Nobody should be able to lift the restrictions without asking:
+            // readers try the owner password first, so reusing the open
+            // password here would lift every restriction for everyone.
+            random_bytes(16).iter().map(|b| format!("{b:02x}")).collect::<String>()
         }
     } else {
         owner.to_string()
@@ -234,6 +237,85 @@ mod tests {
         assert!(!doc.is_encrypted());
         assert!(all_text(&open).contains("Page two"));
         assert!(unprotect(open, "").is_err());
+    }
+
+    #[test]
+    fn restrictions_hold_when_only_an_open_password_is_given() {
+        let _g = lock();
+        let plain = text_pdf(&[&["Hello"]]);
+        let locked = protect(&plain, "reader", "", Allow { print: false, copy: false, ..Default::default() }).unwrap();
+        let doc = Document::open(locked, "reader").unwrap();
+        let allow = Allow::from_bits(doc.permissions());
+        assert!(!allow.print && !allow.copy, "the open password must not lift the restrictions");
+        assert!(allow.annotate);
+    }
+
+    /// Checks the AES-256 (revision 6) encryption dictionary independently of
+    /// PDFium: the user key unlocks the file key, and the encrypted /Perms
+    /// block holds the same permissions as /P.
+    #[test]
+    fn r6_dictionary_is_consistent() {
+        use aes::cipher::{BlockDecrypt, BlockDecryptMut, KeyInit, KeyIvInit};
+        use sha2::Digest;
+        let plain = text_pdf(&[&["Hello"]]);
+        let allow = Allow { print: false, edit: false, ..Default::default() };
+        let locked = protect(&plain, "user pw", "owner pw", allow).unwrap();
+        let doc = lopdf::Document::load_mem(&locked).unwrap();
+        let enc_id = doc.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+        let enc = doc.get_dictionary(enc_id).unwrap();
+        let get = |k: &[u8]| match enc.get(k).unwrap() {
+            lopdf::Object::String(s, _) => s.clone(),
+            o => panic!("{o:?}"),
+        };
+        assert_eq!(enc.get(b"V").unwrap().as_i64().unwrap(), 5);
+        assert_eq!(enc.get(b"R").unwrap().as_i64().unwrap(), 6);
+        let (u, ue, o, perms) = (get(b"U"), get(b"UE"), get(b"O"), get(b"Perms"));
+        assert_eq!((u.len(), ue.len(), o.len(), perms.len()), (48, 32, 48, 16));
+        // ISO 32000-2 algorithm 2.B.
+        fn hash(pw: &[u8], salt: &[u8], udata: &[u8]) -> Vec<u8> {
+            let mut k: Vec<u8> = sha2::Sha256::digest([pw, salt, udata].concat()).to_vec();
+            let mut round = 0usize;
+            loop {
+                let k1: Vec<u8> = [pw, &k[..], udata].concat().repeat(64);
+                let mut e = k1.clone();
+                let mut c = cbc::Encryptor::<aes::Aes128>::new_from_slices(&k[..16], &k[16..32]).unwrap();
+                for chunk in e.chunks_mut(16) {
+                    use aes::cipher::BlockEncryptMut;
+                    c.encrypt_block_mut(aes::Block::from_mut_slice(chunk));
+                }
+                let m: u32 = e[..16].iter().map(|&b| b as u32).sum::<u32>() % 3;
+                k = match m {
+                    0 => sha2::Sha256::digest(&e).to_vec(),
+                    1 => sha2::Sha384::digest(&e).to_vec(),
+                    _ => sha2::Sha512::digest(&e).to_vec(),
+                };
+                round += 1;
+                if round >= 64 && (*e.last().unwrap() as usize) <= round - 32 {
+                    break;
+                }
+            }
+            k[..32].to_vec()
+        }
+        let pw = b"user pw";
+        assert_eq!(hash(pw, &u[32..40], &[]), u[..32].to_vec(), "user password check");
+        let ik = hash(pw, &u[40..48], &[]);
+        let mut fk = ue.clone();
+        let mut dec = cbc::Decryptor::<aes::Aes256>::new_from_slices(&ik, &[0u8; 16]).unwrap();
+        for chunk in fk.chunks_mut(16) {
+            dec.decrypt_block_mut(aes::Block::from_mut_slice(chunk));
+        }
+        let owner = b"owner pw";
+        assert_eq!(hash(owner, &o[32..40], &u), o[..32].to_vec(), "owner password check");
+        let cipher = aes::Aes256::new_from_slice(&fk).unwrap();
+        let mut block = aes::Block::clone_from_slice(&perms);
+        cipher.decrypt_block(&mut block);
+        assert_eq!(&block[9..12], b"adb");
+        assert_eq!(block[8], b'T', "EncryptMetadata true");
+        let p = enc.get(b"P").unwrap().as_i64().unwrap() as i32 as u32;
+        assert_eq!(u32::from_le_bytes([block[0], block[1], block[2], block[3]]), p);
+        assert_eq!(&block[4..8], &[0xFF; 4]);
+        let a = Allow::from_bits(p);
+        assert!(!a.print && !a.edit && a.copy && a.annotate);
     }
 
     #[test]

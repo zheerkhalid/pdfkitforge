@@ -1760,9 +1760,10 @@ dependencies = [
 
 [[package]]
 name = "pdfkitforge"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
+ "cbc",
  "eframe",
  "embed-resource",
  "flate2",

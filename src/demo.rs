@@ -370,6 +370,57 @@ mod tests {
     use crate::pdf::testutil::all_text;
     use crate::pdfium::lock;
 
+    /// The compare demo: the old words are gone from the revised report,
+    /// with no leftover letters next to the new ones ("one days").
+    #[test]
+    fn revised_report_has_no_leftover_letters() {
+        let _g = lock();
+        let find = |bytes: &[u8], page: usize, word: &str| -> Option<PdfRect> {
+            let d = Document::open(bytes.to_vec(), "").unwrap();
+            let pg = d.page(page).unwrap();
+            let chars = pg.text().unwrap().chars();
+            let opts = pdf::search::Options::default();
+            let prep = pdf::search::prepare(&chars, &opts);
+            let (a, b) = *pdf::search::find(&prep, word, &opts).first()?;
+            pdf::search::rects(&chars, a, b).into_iter().reduce(|x, y| x.union(&y))
+        };
+        let old = report_pdf().unwrap();
+        let new = report_v2_pdf().unwrap();
+        let doc = Document::open(new.clone(), "").unwrap();
+        let p0 = crate::pdf::testutil::page_text(&doc, 0);
+        let p1 = crate::pdf::testutil::page_text(&doc, 1);
+        drop(doc);
+        assert!(!p0.contains("18 percent") && p0.contains("21 percent"), "{p0}");
+        assert!(!p1.contains("two days") && p1.contains("one day"), "{p1}");
+        for (page, gone, added) in [(1usize, "two days", "one day"), (0, "18 percent", "21 percent")] {
+            let was = find(&old, page, gone).unwrap();
+            let now = find(&new, page, added).unwrap();
+            let d = Document::open(new.clone(), "").unwrap();
+            let pg = d.page(page).unwrap();
+            let scale = 3.0;
+            let img = pg.render(&crate::pdfium::RenderRequest { scale, region: None, opts: Default::default() }).unwrap();
+            let h = pg.height();
+            // Where the old words were, right of the new ones: blank.
+            let (x0, x1) = (now.right + 1.5, was.right + 2.0);
+            let (y0, y1) = (was.bottom + 0.5, was.top - 0.5);
+            let mut ink = 0;
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let (px, py) = ((x * scale) as u32, ((h - y) * scale) as u32);
+                    let k = ((py * img.width + px) * 4) as usize;
+                    if img.pixels[k..k + 3].iter().any(|&c| c < 200) {
+                        ink += 1;
+                    }
+                    x += 1.0 / scale;
+                }
+                y += 1.0 / scale;
+            }
+            assert_eq!(ink, 0, "letters of \"{gone}\" are still drawn after \"{added}\"");
+        }
+    }
+
     #[test]
     fn demo_documents_build() {
         let _g = lock();

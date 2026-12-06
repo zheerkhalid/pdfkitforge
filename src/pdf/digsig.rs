@@ -619,6 +619,32 @@ fn chain_trusted(c: *const CERT_CONTEXT) -> bool {
     }
 }
 
+/// Whether the bytes left out of the signed range are exactly the hex string
+/// holding this signature's value. Without this check a forged byte range
+/// could leave out any stretch that happens to start with `<` and end with
+/// `>` (for example a changed page), and the rest would still verify.
+fn gap_is_contents(gap: &[u8], contents: &[u8]) -> bool {
+    if gap.len() < 2 || gap[0] != b'<' || gap[gap.len() - 1] != b'>' {
+        return false;
+    }
+    let digits: Vec<u8> = gap[1..gap.len() - 1].iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+    if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let val = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    let mut decoded: Vec<u8> = digits.chunks(2).map(|p| (val(p[0]) << 4) | p.get(1).map(|&c| val(c)).unwrap_or(0)).collect();
+    // Trailing zero padding may or may not be reported by the parser.
+    let trim = |v: &mut Vec<u8>| {
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+    };
+    let mut want = contents.to_vec();
+    trim(&mut decoded);
+    trim(&mut want);
+    !want.is_empty() && decoded == want
+}
+
 /// Checks every signature in the file. `doc` must be the opened `bytes`.
 pub fn verify(doc: &Document, bytes: &[u8]) -> Vec<Check> {
     let mut out = Vec::new();
@@ -631,7 +657,8 @@ pub fn verify(doc: &Document, bytes: &[u8]) -> Vec<Check> {
             && br[1] < br[2]
             && (br[2] + br[3]) as usize <= bytes.len()
             && bytes.get(br[1] as usize) == Some(&b'<')
-            && bytes.get(br[2] as usize - 1) == Some(&b'>');
+            && bytes.get(br[2] as usize - 1) == Some(&b'>')
+            && gap_is_contents(&bytes[br[1] as usize..br[2] as usize], &s.contents);
         if !ok_range {
             c.problem = "The signature's byte range is damaged.".into();
             out.push(c);
@@ -745,6 +772,50 @@ mod tests {
         assert_eq!(checks.len(), 2);
         assert!(checks.iter().all(|c| c.intact));
         assert_eq!(checks.iter().filter(|c| c.covers_whole_file).count(), 1);
+    }
+
+    #[test]
+    fn byte_range_gap_must_be_the_signature_value() {
+        let sig = [0x30u8, 0x03, 0x02, 0x01, 0x05];
+        assert!(gap_is_contents(b"<3003020105000000>", &sig));
+        assert!(gap_is_contents(b"<30030201
+05>", &sig));
+        // Any other stretch that merely starts with < and ends with > is refused.
+        assert!(!gap_is_contents(b"<< /Type /Page /Contents 9 0 R >>", &sig));
+        assert!(!gap_is_contents(b"<<>>", &sig));
+        assert!(!gap_is_contents(b"<FFFF>", &sig));
+        assert!(!gap_is_contents(b"<>", &sig));
+        assert!(!gap_is_contents(b"<3003020105>", &[]));
+    }
+
+    #[test]
+    fn signature_wrapping_is_not_reported_intact() {
+        let _g = lock();
+        let signer = Signer::from_pfx(PFX, "test").unwrap();
+        let input = text_pdf(&[&["Pay 100 dollars"]]);
+        let signed = sign(&input, &signer, &SignOptions::default()).unwrap();
+        assert!(check(&signed)[0].intact);
+        // Signature wrapping: the signed bytes stay exactly as they were, but
+        // the zero padding of the signature value is replaced with content
+        // of the attacker's choosing (here a new dictionary entry).
+        let d = Document::open(signed.clone(), "").unwrap();
+        let s = &d.signatures()[0];
+        let (a, b) = (s.byte_range[1] as usize, s.byte_range[2] as usize);
+        let n = der_len(&s.contents).unwrap();
+        let hex: String = s.contents[..n].iter().map(|b| format!("{b:02X}")).collect();
+        drop(d);
+        let head = format!("<{hex}> /Injected (");
+        let tail = ") /Pad <00>";
+        let fill = (b - a) - head.len() - tail.len();
+        let gap = format!("{head}{}{tail}", "x".repeat(fill));
+        assert_eq!(gap.len(), b - a);
+        let mut forged = signed.clone();
+        forged[a..b].copy_from_slice(gap.as_bytes());
+        assert_ne!(forged, signed);
+        let c = check(&forged);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(!c[0].intact, "a changed file must not be reported as intact: {c:?}");
+        assert!(!c[0].problem.is_empty());
     }
 
     #[test]

@@ -258,6 +258,9 @@ pub struct Document {
     pub(crate) h: FPDF_DOCUMENT,
     _bytes: Vec<u8>,
     form: Option<Box<FormEnv>>,
+    /// Fonts loaded from font files, by (length, hash) of the file, so a font
+    /// is embedded once however many times text is added with it.
+    fonts: std::cell::RefCell<Vec<(usize, u64, FPDF_FONT)>>,
 }
 
 struct FormEnv {
@@ -276,6 +279,9 @@ impl Drop for Document {
             if let Some(f) = self.form.take() {
                 (api().FPDFDOC_ExitFormFillEnvironment)(f.h);
                 drop(f.info);
+            }
+            for (_, _, f) in self.fonts.borrow_mut().drain(..) {
+                (api().FPDFFont_Close)(f);
             }
             (api().FPDF_CloseDocument)(self.h);
         }
@@ -353,6 +359,7 @@ impl Document {
             h,
             _bytes: bytes,
             form: None,
+            fonts: Default::default(),
         })
     }
 
@@ -368,6 +375,7 @@ impl Document {
             h,
             _bytes: Vec::new(),
             form: None,
+            fonts: Default::default(),
         })
     }
 
@@ -612,6 +620,7 @@ impl Document {
             h,
             _bytes: Vec::new(),
             form: None,
+            fonts: Default::default(),
         })
     }
 
@@ -710,11 +719,24 @@ impl Document {
         out
     }
 
-    /// Loads a TrueType font (embedded whole) for new text.
+    /// Loads a TrueType font (embedded whole) for new text. The same font
+    /// file loaded again into this document reuses the first copy.
     pub fn load_font(&self, data: &[u8], cid: bool) -> Option<Font> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        data.hash(&mut hasher);
+        cid.hash(&mut hasher);
+        let key = (data.len(), hasher.finish());
+        if let Some(&(_, _, h)) = self.fonts.borrow().iter().find(|f| (f.0, f.1) == key) {
+            return Some(Font { h, close: false });
+        }
         // SAFETY: PDFium copies the font data.
         let h = unsafe { (api().FPDFText_LoadFont)(self.h, data.as_ptr(), data.len() as u32, FONT_TRUETYPE, cid as c_int) };
-        (!h.is_null()).then_some(Font { h })
+        if h.is_null() {
+            return None;
+        }
+        self.fonts.borrow_mut().push((key.0, key.1, h));
+        Some(Font { h, close: false })
     }
 
     /// One of the 14 standard fonts ("Helvetica", "Helvetica-Bold", ...).
@@ -722,7 +744,7 @@ impl Document {
         let n = CString::new(name).ok()?;
         // SAFETY: valid handle and name.
         let h = unsafe { (api().FPDFText_LoadStandardFont)(self.h, n.as_ptr()) };
-        (!h.is_null()).then_some(Font { h })
+        (!h.is_null()).then_some(Font { h, close: true })
     }
 
     /// A new image object holding a bitmap.
@@ -816,12 +838,16 @@ impl Document {
 /// that use it.
 pub struct Font {
     h: FPDF_FONT,
+    /// False for fonts kept by the document (closed with it).
+    close: bool,
 }
 
 impl Drop for Font {
     fn drop(&mut self) {
-        // SAFETY: font handle created once, closed once.
-        unsafe { (api().FPDFFont_Close)(self.h) }
+        if self.close {
+            // SAFETY: font handle created once, closed once.
+            unsafe { (api().FPDFFont_Close)(self.h) }
+        }
     }
 }
 
@@ -1144,6 +1170,28 @@ impl PageObject {
         }
     }
 
+    /// The pixels of an image object with its transparency (soft mask,
+    /// stencil mask or colour key) as alpha, one pixel per image sample.
+    /// `None` when PDFium cannot produce them at the image's own size.
+    pub fn image_pixels_with_alpha(&mut self, doc: &Document, page: &Page<'_>) -> Option<Rgba> {
+        let (w, h) = self.image_pixel_size()?;
+        let m = self.matrix()?;
+        // Rendered at exactly one device pixel per sample.
+        self.set_matrix([w as f32, 0.0, 0.0, h as f32, 0.0, 0.0]);
+        // SAFETY: valid document, page and image object; the bitmap is ours.
+        let out = unsafe {
+            let b = (api().FPDFImageObj_GetRenderedBitmap)(doc.h, page.h, self.h);
+            if b.is_null() {
+                None
+            } else {
+                let bmp = Bitmap { h: b };
+                Some(bmp.to_rgba(false))
+            }
+        };
+        self.set_matrix(m);
+        out.filter(|img| img.width == w && img.height == h)
+    }
+
     /// Replaces the pixels of an image object.
     pub fn set_image_pixels(&mut self, img: &Rgba) -> Result<(), String> {
         let bmp = Bitmap::from_rgba(img)?;
@@ -1181,9 +1229,226 @@ impl PageObject {
         }
     }
 
+    /// Takes a child out of a form XObject; the caller owns it afterwards
+    /// (to insert it elsewhere).
+    pub fn form_take(&mut self, child: PageObject) -> Option<PageObject> {
+        // SAFETY: the child belongs to this form; after removal it is ours.
+        unsafe {
+            let ok = (api().FPDFFormObj_RemoveObject)(self.h, child.h) != 0;
+            let h = child.h;
+            std::mem::forget(child);
+            ok.then_some(PageObject { h, owned: true })
+        }
+    }
+
+    /// Applies `m` to the object's clipping path (see [`PageObject::transform`]).
+    pub fn transform_clip(&mut self, m: [f64; 6]) {
+        // SAFETY: valid object.
+        unsafe { (api().FPDFPageObj_TransformClipPath)(self.h, m[0], m[1], m[2], m[3], m[4], m[5]) }
+    }
+
+    /// The marked-content id of the object (-1: none).
+    pub fn marked_content_id(&self) -> i32 {
+        // SAFETY: valid object.
+        unsafe { (api().FPDFPageObj_GetMarkedContentID)(self.h) }
+    }
+
+    /// Text-valued properties `key` of the object's marked-content tags
+    /// (for example `ActualText` or `Alt`).
+    pub fn mark_strings(&self, key: &str) -> Vec<String> {
+        let Ok(k) = CString::new(key) else { return Vec::new() };
+        let mut out = Vec::new();
+        // SAFETY: valid object; marks are owned by it; buffers sized as reported.
+        unsafe {
+            let n = (api().FPDFPageObj_CountMarks)(self.h).max(0);
+            for i in 0..n {
+                let m = (api().FPDFPageObj_GetMark)(self.h, i as c_ulong);
+                if m.is_null() {
+                    continue;
+                }
+                let mut need: c_ulong = 0;
+                if (api().FPDFPageObjMark_GetParamStringValue)(m, k.as_ptr(), std::ptr::null_mut(), 0, &mut need) == 0 || need < 2 {
+                    continue;
+                }
+                let mut buf = vec![0u16; need as usize / 2 + 1];
+                let mut got: c_ulong = 0;
+                if (api().FPDFPageObjMark_GetParamStringValue)(m, k.as_ptr(), buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as c_ulong, &mut got) != 0 {
+                    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    out.push(String::from_utf16_lossy(&buf[..end]));
+                }
+            }
+        }
+        out
+    }
+
+    /// Removes property `key` from the object's marked-content tags where
+    /// its text is one of `values` (the whole tag when the property cannot
+    /// be removed on its own). Returns how many were removed.
+    pub fn remove_mark_strings(&mut self, key: &str, values: &std::collections::HashSet<String>) -> usize {
+        let Ok(k) = CString::new(key) else { return 0 };
+        let mut removed = 0;
+        // SAFETY: valid object; marks are owned by it.
+        unsafe {
+            let mut i = (api().FPDFPageObj_CountMarks)(self.h).max(0);
+            while i > 0 {
+                i -= 1;
+                let m = (api().FPDFPageObj_GetMark)(self.h, i as c_ulong);
+                if m.is_null() {
+                    continue;
+                }
+                let mut need: c_ulong = 0;
+                if (api().FPDFPageObjMark_GetParamStringValue)(m, k.as_ptr(), std::ptr::null_mut(), 0, &mut need) == 0 || need < 2 {
+                    continue;
+                }
+                let mut buf = vec![0u16; need as usize / 2 + 1];
+                let mut got: c_ulong = 0;
+                if (api().FPDFPageObjMark_GetParamStringValue)(m, k.as_ptr(), buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as c_ulong, &mut got) == 0 {
+                    continue;
+                }
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                if !values.contains(&String::from_utf16_lossy(&buf[..end])) {
+                    continue;
+                }
+                if (api().FPDFPageObjMark_RemoveParam)(self.h, m, k.as_ptr()) == 0 {
+                    (api().FPDFPageObj_RemoveMark)(self.h, m);
+                }
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     pub fn same(&self, other: &PageObject) -> bool {
         self.h == other.h
     }
+
+    /// The segments of a path object, in the path's own space (apply
+    /// [`PageObject::matrix`] for page space).
+    pub fn path_segments(&self) -> Vec<PathSeg> {
+        // SAFETY: valid path object; segments are owned by it.
+        unsafe {
+            let n = (api().FPDFPath_CountSegments)(self.h).max(0);
+            (0..n).filter_map(|i| seg_of((api().FPDFPath_GetPathSegment)(self.h, i))).collect()
+        }
+    }
+
+    /// Fill mode (see `ffi::FILL_*`) and whether the path is stroked.
+    pub fn draw_mode(&self) -> (i32, bool) {
+        let (mut f, mut s) = (0 as c_int, 0 as c_int);
+        // SAFETY: valid path object.
+        unsafe { (api().FPDFPath_GetDrawMode)(self.h, &mut f, &mut s) };
+        (f, s != 0)
+    }
+
+    pub fn stroke(&self) -> Option<([u8; 4], f32)> {
+        let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+        let mut w = 0f32;
+        // SAFETY: valid object.
+        unsafe {
+            if (api().FPDFPageObj_GetStrokeColor)(self.h, &mut r, &mut g, &mut b, &mut a) == 0 {
+                return None;
+            }
+            (api().FPDFPageObj_GetStrokeWidth)(self.h, &mut w);
+        }
+        Some(([r as u8, g as u8, b as u8, a as u8], w))
+    }
+
+    /// Line join and cap (PDF values).
+    pub fn line_style(&self) -> (i32, i32) {
+        // SAFETY: valid object.
+        unsafe { ((api().FPDFPageObj_GetLineJoin)(self.h), (api().FPDFPageObj_GetLineCap)(self.h)) }
+    }
+
+    /// Sets stroke colour, width, join and cap exactly.
+    pub fn set_stroke_style(&mut self, rgba: [u8; 4], width: f32, join: i32, cap: i32) {
+        // SAFETY: valid object.
+        unsafe {
+            (api().FPDFPageObj_SetStrokeColor)(self.h, rgba[0] as u32, rgba[1] as u32, rgba[2] as u32, rgba[3] as u32);
+            (api().FPDFPageObj_SetStrokeWidth)(self.h, width);
+            (api().FPDFPageObj_SetLineJoin)(self.h, join.max(0));
+            (api().FPDFPageObj_SetLineCap)(self.h, cap.max(0));
+        }
+    }
+
+    /// The dash pattern and phase (empty: solid).
+    pub fn dash(&self) -> (Vec<f32>, f32) {
+        // SAFETY: valid object; the buffer holds `n` values.
+        unsafe {
+            let n = (api().FPDFPageObj_GetDashCount)(self.h).max(0) as usize;
+            let mut v = vec![0f32; n];
+            let mut phase = 0f32;
+            if n > 0 && (api().FPDFPageObj_GetDashArray)(self.h, v.as_mut_ptr(), n) == 0 {
+                v.clear();
+            }
+            (api().FPDFPageObj_GetDashPhase)(self.h, &mut phase);
+            (v, phase)
+        }
+    }
+
+    pub fn set_dash(&mut self, dash: &[f32], phase: f32) {
+        if dash.is_empty() {
+            return;
+        }
+        // SAFETY: valid object; `dash` outlives the call.
+        unsafe { (api().FPDFPageObj_SetDashArray)(self.h, dash.as_ptr(), dash.len(), phase) };
+    }
+
+    /// The clipping paths that apply to the object, in page space.
+    /// `None`: the clip could not be read.
+    pub fn clip_paths(&self) -> Option<Vec<Vec<PathSeg>>> {
+        // SAFETY: valid object; the clip path is owned by it.
+        unsafe {
+            let c = (api().FPDFPageObj_GetClipPath)(self.h);
+            if c.is_null() {
+                return Some(Vec::new());
+            }
+            // -1: the object has no clip.
+            let n = (api().FPDFClipPath_CountPaths)(c);
+            if n < 0 {
+                return Some(Vec::new());
+            }
+            let mut out = Vec::new();
+            for p in 0..n {
+                let k = (api().FPDFClipPath_CountPathSegments)(c, p);
+                if k < 0 {
+                    return None;
+                }
+                let segs: Vec<PathSeg> = (0..k).filter_map(|i| seg_of((api().FPDFClipPath_GetPathSegment)(c, p, i))).collect();
+                if segs.len() != k as usize {
+                    return None;
+                }
+                out.push(segs);
+            }
+            Some(out)
+        }
+    }
+}
+
+/// One point of a path: `kind` is `ffi::SEGMENT_*`; a Bézier curve is three
+/// consecutive `SEGMENT_BEZIERTO` points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathSeg {
+    pub kind: i32,
+    pub x: f32,
+    pub y: f32,
+    pub close: bool,
+}
+
+/// SAFETY: `s` is null or a valid segment.
+unsafe fn seg_of(s: FPDF_PATHSEGMENT) -> Option<PathSeg> {
+    if s.is_null() {
+        return None;
+    }
+    let (mut x, mut y) = (0f32, 0f32);
+    if (api().FPDFPathSegment_GetPoint)(s, &mut x, &mut y) == 0 {
+        return None;
+    }
+    Some(PathSeg {
+        kind: (api().FPDFPathSegment_GetType)(s),
+        x,
+        y,
+        close: (api().FPDFPathSegment_GetClose)(s) != 0,
+    })
 }
 
 /// A rendered region of a page.

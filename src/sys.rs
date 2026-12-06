@@ -18,6 +18,43 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+/// Writes a file without ever leaving a half-written one in its place: the
+/// bytes go to a new temporary file in the same folder, are flushed to the
+/// disk, and only then does the temporary file replace the target. If
+/// anything fails the original file is untouched and the temporary file is
+/// removed.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    let mut attempt = 0;
+    let (tmp, mut f) = loop {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{}-{n}.pdfkitforge-tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// NUL-terminated UTF-16 copy of a string.
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -136,5 +173,30 @@ mod tests {
         assert!(single_instance(&name).is_none());
         drop(first);
         assert!(single_instance(&name).is_some());
+    }
+}
+
+#[cfg(test)]
+mod atomic_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("pkf-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("doc.pdf");
+        std::fs::write(&f, b"old contents").unwrap();
+        write_atomic(&f, b"new contents").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"new contents");
+        // A failed write (target is a folder) keeps everything as it was.
+        let sub = dir.join("folder.pdf");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(write_atomic(&sub, b"x").is_err());
+        assert!(sub.is_dir());
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("pdfkitforge-tmp")).collect();
+        assert!(left.is_empty(), "temporary files left behind");
+        // A missing folder fails without creating anything.
+        assert!(write_atomic(&dir.join("nope").join("a.pdf"), b"x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

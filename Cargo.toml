@@ -1,6 +1,6 @@
 [package]
 name = "pdfkitforge"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "View, organise, annotate, fill, sign, protect, compress, convert and OCR PDF files, offline"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -71,6 +71,10 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[dev-dependencies]
+# Checks the AES-256 encryption dictionary independently in tests.
+cbc = "0.1"
 
 [build-dependencies]
 tiny-skia = "0.11"

@@ -22,7 +22,7 @@ pub fn merge(sources: Vec<Source>, bookmarks: bool) -> Result<Vec<u8>, String> {
         return Err("Add at least one file.".into());
     }
     let mut out = Document::new()?;
-    let mut marks = Vec::new();
+    let mut used: Vec<(Document, Vec<usize>, String)> = Vec::new();
     for s in sources {
         let src = Document::open(s.bytes, &s.password).map_err(|e| format!("{}: {e}", s.label))?;
         let pages: Vec<usize> = if s.pages.is_empty() {
@@ -36,17 +36,14 @@ pub fn merge(sources: Vec<Source>, bookmarks: bool) -> Result<Vec<u8>, String> {
         let at = out.page_count();
         out.import_pages(&src, &pages, at)
             .map_err(|e| format!("{}: {e}", s.label))?;
-        marks.push((s.label.clone(), at));
+        used.push((src, pages, s.label.clone()));
     }
     if out.page_count() == 0 {
         return Err("The files have no pages.".into());
     }
     let bytes = out.save(false)?;
-    if bookmarks && marks.len() > 1 {
-        lowlevel::add_outline(&bytes, &marks)
-    } else {
-        Ok(bytes)
-    }
+    let parts: Vec<(&Document, &[usize], &str)> = used.iter().map(|(d, p, l)| (d, p.as_slice(), l.as_str())).collect();
+    carry_structure(bytes, &parts, bookmarks && parts.len() > 1)
 }
 
 /// A copy of some pages as a new document.
@@ -56,7 +53,71 @@ pub fn extract(doc: &Document, pages: &[usize]) -> Result<Vec<u8>, String> {
     }
     let mut out = Document::new()?;
     out.import_pages(doc, pages, 0)?;
-    out.save(false)
+    let bytes = out.save(false)?;
+    carry_structure(bytes, &[(doc, pages, "")], false)
+}
+
+/// Bookmarks of a source mapped to output pages. An entry whose page was not
+/// copied is left out, its children moving up a level.
+fn map_outline(items: &[crate::pdfium::Outline], map: &impl Fn(usize) -> Option<usize>) -> Vec<lowlevel::OutlineNode> {
+    let mut out = Vec::new();
+    for it in items {
+        let kids = map_outline(&it.children, map);
+        match it.page.and_then(map) {
+            Some(p) => out.push(lowlevel::OutlineNode { title: it.title.clone(), page: p, y: it.y, children: kids }),
+            None => out.extend(kids),
+        }
+    }
+    out
+}
+
+/// After pages were copied (PDFium drops or breaks links to pages copied
+/// later, and never copies bookmarks): points links between copied pages at
+/// their new places, removes links to pages left behind, and carries the
+/// bookmarks of the copied pages over. With `per_file`, each source gets a
+/// bookmark of its own (its label) holding its bookmarks.
+fn carry_structure(bytes: Vec<u8>, parts: &[(&Document, &[usize], &str)], per_file: bool) -> Result<Vec<u8>, String> {
+    use crate::pdfium::LinkTarget;
+    use std::collections::HashMap;
+    // (source, source page) -> first output page.
+    let mut first: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut origin: Vec<(usize, usize)> = Vec::new();
+    for (s, (_, pages, _)) in parts.iter().enumerate() {
+        for &p in pages.iter() {
+            first.entry((s, p)).or_insert(origin.len());
+            origin.push((s, p));
+        }
+    }
+    let mut fixes = Vec::new();
+    for (i, &(s, p)) in origin.iter().enumerate() {
+        let Ok(page) = parts[s].0.page(p) else { continue };
+        for l in page.links() {
+            if let LinkTarget::Page(t, y) = l.target {
+                fixes.push(lowlevel::LinkFix {
+                    page: i,
+                    rect: [l.rect.left, l.rect.bottom, l.rect.right, l.rect.top],
+                    target: first.get(&(s, t)).map(|&j| (j, y)),
+                });
+            }
+        }
+    }
+    let mut nodes = Vec::new();
+    let mut start = 0;
+    for (s, (doc, pages, label)) in parts.iter().enumerate() {
+        let mapped = map_outline(&doc.outline(10_000), &|p| first.get(&(s, p)).copied());
+        if per_file {
+            nodes.push(lowlevel::OutlineNode { title: label.to_string(), page: start, y: None, children: mapped });
+        } else {
+            nodes.extend(mapped);
+        }
+        start += pages.len();
+    }
+    let bytes = if fixes.is_empty() { bytes } else { lowlevel::fix_links(&bytes, &fixes)? };
+    if nodes.is_empty() {
+        Ok(bytes)
+    } else {
+        lowlevel::write_outline(&bytes, &nodes)
+    }
 }
 
 /// How to split.
@@ -478,5 +539,104 @@ mod tests {
         let d = Document::open(out, "").unwrap();
         assert_eq!(d.page_count(), 1);
         assert!(page_text(&d, 0).contains("Page three"));
+    }
+
+    /// Three pages; page 1 links to page 3 and page 2; outline to pages 2 and 3.
+    pub(crate) fn linked_pdf() -> Vec<u8> {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 12 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [10 0 R 11 0 R] >>".into(),
+            "<< >>\nstream\nBT /F1 14 Tf 72 740 Td (Page one) Tj ET\nendstream".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>".into(),
+            "<< >>\nstream\nBT /F1 14 Tf 72 740 Td (Page two) Tj ET\nendstream".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 9 0 R >>".into(),
+            "<< >>\nstream\nBT /F1 14 Tf 72 740 Td (SECRET page three) Tj ET\nendstream".into(),
+            "<< /Type /Annot /Subtype /Link /Rect [72 700 200 720] /Border [0 0 0] /Dest [8 0 R /XYZ 0 792 0] >>".into(),
+            "<< /Type /Annot /Subtype /Link /Rect [72 600 200 620] /Border [0 0 0] /A << /S /GoTo /D [6 0 R /Fit] >> >>".into(),
+            "<< /Type /Outlines /First 13 0 R /Last 14 0 R /Count 2 >>".into(),
+            "<< /Title (Chapter two) /Parent 12 0 R /Next 14 0 R /Dest [6 0 R /Fit] >>".into(),
+            "<< /Title (Chapter three) /Parent 12 0 R /Prev 13 0 R /Dest [8 0 R /Fit] >>".into(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            let o = if o.contains("stream\n") {
+                let body = o.split("stream\n").nth(1).unwrap().trim_end_matches("\nendstream");
+                format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len())
+            } else {
+                o.clone()
+            };
+            out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, o).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        out
+    }
+
+    fn links_of(bytes: &[u8]) -> Vec<Vec<String>> {
+        let e = Document::open(bytes.to_vec(), "").unwrap();
+        (0..e.page_count()).map(|p| e.page(p).unwrap().links().iter().map(|l| format!("{:?}", l.target)).collect()).collect()
+    }
+
+    fn page_objects(bytes: &[u8]) -> usize {
+        let l = lowlevel::load(bytes).unwrap();
+        l.objects
+            .values()
+            .filter(|o| o.as_dict().ok().and_then(|d| d.get(b"Type").ok()).and_then(|t| t.as_name().ok()) == Some(b"Page".as_slice()))
+            .count()
+    }
+
+    fn outline_of(bytes: &[u8]) -> Vec<(String, Option<usize>, usize)> {
+        let e = Document::open(bytes.to_vec(), "").unwrap();
+        e.outline(100).iter().map(|o| (o.title.clone(), o.page, o.children.len())).collect()
+    }
+
+    #[test]
+    fn links_and_bookmarks_survive_extract_split_and_merge() {
+        let _g = lock();
+        let src = linked_pdf();
+        let d = Document::open(src.clone(), "").unwrap();
+        // A link to a page copied later used to be lost.
+        let out = extract(&d, &[0, 2]).unwrap();
+        assert_eq!(links_of(&out), vec![vec!["Page(1, Some(792.0))".to_string()], vec![]]);
+        assert_eq!(outline_of(&out), vec![("Chapter three".to_string(), Some(1), 0)]);
+        assert_eq!(page_objects(&out), 2);
+        let out = extract(&d, &[2, 0]).unwrap();
+        assert_eq!(links_of(&out)[1], vec!["Page(0, Some(792.0))".to_string()]);
+        // Links to pages left behind are removed, and nothing of those pages comes along.
+        let out = extract(&d, &[0]).unwrap();
+        assert_eq!(links_of(&out), vec![Vec::<String>::new()]);
+        assert_eq!(page_objects(&out), 1);
+        assert!(!String::from_utf8_lossy(&lowlevel::raw_dump(&out)).contains("SECRET"));
+        assert!(outline_of(&out).is_empty());
+        // Split parts keep their own bookmarks.
+        let parts = split(&d, &SplitMode::EveryN(2)).unwrap();
+        assert_eq!(outline_of(&parts[0].bytes), vec![("Chapter two".to_string(), Some(1), 0)]);
+        assert_eq!(outline_of(&parts[1].bytes), vec![("Chapter three".to_string(), Some(0), 0)]);
+        // Merge: each file's links point inside its own copy, bookmarks nest under the file.
+        let m = merge(
+            vec![
+                Source { bytes: src.clone(), password: String::new(), label: "A".into(), pages: vec![] },
+                Source { bytes: src.clone(), password: String::new(), label: "B".into(), pages: vec![] },
+            ],
+            true,
+        )
+        .unwrap();
+        let l = links_of(&m);
+        assert_eq!(l[0], vec!["Page(2, Some(792.0))".to_string(), "Page(1, None)".to_string()]);
+        assert_eq!(l[3], vec!["Page(5, Some(792.0))".to_string(), "Page(4, None)".to_string()]);
+        assert_eq!(outline_of(&m), vec![("A".to_string(), Some(0), 2), ("B".to_string(), Some(3), 2)]);
+        let e = Document::open(m, "").unwrap();
+        assert_eq!(e.outline(100)[1].children[1].page, Some(5));
+        // Without file bookmarks the sources' own bookmarks are still kept.
+        let m = merge(vec![Source { bytes: src, password: String::new(), label: "A".into(), pages: vec![1, 2] }], false).unwrap();
+        assert_eq!(outline_of(&m), vec![("Chapter two".to_string(), Some(0), 0), ("Chapter three".to_string(), Some(1), 0)]);
     }
 }

@@ -213,6 +213,9 @@ pub struct DocView {
     pub drag: Option<Drag>,
     pub annot_sel: Option<(usize, usize)>,
     pub marks: Vec<(usize, PdfRect)>,
+    /// Text marked by searching, also removed from metadata, bookmarks and
+    /// comments when the redaction is applied.
+    pub redact_terms: Vec<(String, crate::pdf::search::Options)>,
     pub org_sel: BTreeSet<usize>,
     pub org_anchor: Option<usize>,
     pub org_drag: Option<usize>,
@@ -262,6 +265,7 @@ impl DocView {
             drag: None,
             annot_sel: None,
             marks: Vec::new(),
+            redact_terms: Vec::new(),
             org_sel: BTreeSet::new(),
             org_anchor: None,
             org_drag: None,
@@ -662,7 +666,7 @@ pub fn canvas(
             }
             let visible = sr.intersects(screen_view);
             paint_page(ui, textures, frame_no, d.id, i, d.version(i), &d.sum.pages[i], sr, clip, night, visible, wanted, previews);
-            if visible && d.page_data(i).is_none() && !d.data_asked.contains(&(i, d.version(i))) {
+            if visible && d.page_data(i).is_none_or(|x| x.light) && !d.data_asked.contains(&(i, d.version(i))) {
                 d.data_asked.insert((i, d.version(i)));
                 actions.push(Action::NeedData(i));
             }

@@ -152,6 +152,151 @@ pub fn font_for(text: &str, style: Style) -> Option<Arc<Vec<u8>>> {
     first
 }
 
+/// A font for the invisible search text, changed so that every glyph is
+/// reached from exactly one character. PDFium writes the ToUnicode map (what
+/// other readers use to copy and search text) from the font's character
+/// map; in fonts where, say, U+06C6 and its presentation form U+FBD9 share a
+/// glyph, the map is ambiguous and readers may give back the presentation
+/// form (or the wrong digit), which then does not match a search.
+pub struct SearchFont {
+    pub data: Arc<Vec<u8>>,
+    /// Characters whose glyph is reached through another character.
+    canon: std::collections::HashMap<char, char>,
+}
+
+impl SearchFont {
+    /// `text` with each character replaced by the one its glyph maps back to.
+    pub fn canonical(&self, text: &str) -> String {
+        text.chars().map(|c| *self.canon.get(&c).unwrap_or(&c)).collect()
+    }
+}
+
+fn is_presentation_form(c: u32) -> bool {
+    (0xFB50..=0xFDFF).contains(&c) || (0xFE70..=0xFEFF).contains(&c) || (0xFB00..=0xFB4F).contains(&c)
+}
+
+/// Builds the one-character-per-glyph copy of a TrueType font. None for
+/// fonts it cannot change (collections, no Unicode map).
+fn one_to_one(bytes: &[u8]) -> Option<SearchFont> {
+    use std::collections::{BTreeMap, HashMap};
+    if bytes.len() < 12 || (bytes[..4] != [0, 1, 0, 0] && &bytes[..4] != b"true") {
+        return None;
+    }
+    let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+    let cmap = face.tables().cmap?;
+    let mut all: BTreeMap<u32, u16> = BTreeMap::new();
+    for sub in cmap.subtables {
+        if !sub.is_unicode() {
+            continue;
+        }
+        sub.codepoints(|cp| {
+            if let Some(g) = sub.glyph_index(cp) {
+                if g.0 != 0 {
+                    all.entry(cp).or_insert(g.0);
+                }
+            }
+        });
+    }
+    if all.is_empty() {
+        return None;
+    }
+    // Best character per glyph: not a presentation form, then the lowest.
+    let mut best: HashMap<u16, u32> = HashMap::new();
+    for (&cp, &g) in &all {
+        let e = best.entry(g).or_insert(cp);
+        if (is_presentation_form(cp), cp) < (is_presentation_form(*e), *e) {
+            *e = cp;
+        }
+    }
+    let mut canon = HashMap::new();
+    for (&cp, &g) in &all {
+        let b = best[&g];
+        if b != cp {
+            if let (Some(from), Some(to)) = (char::from_u32(cp), char::from_u32(b)) {
+                canon.insert(from, to);
+            }
+        }
+    }
+    let mut pairs: Vec<(u32, u16)> = best.iter().map(|(&g, &cp)| (cp, g)).collect();
+    pairs.sort_unstable();
+    // cmap format 12 groups.
+    let mut groups: Vec<(u32, u32, u32)> = Vec::new();
+    for (cp, g) in pairs {
+        match groups.last_mut() {
+            Some(last) if last.1 + 1 == cp && last.2 + (last.1 - last.0) + 1 == g as u32 => last.1 = cp,
+            _ => groups.push((cp, cp, g as u32)),
+        }
+    }
+    let mut sub = Vec::new();
+    sub.extend_from_slice(&12u16.to_be_bytes());
+    sub.extend_from_slice(&0u16.to_be_bytes());
+    sub.extend_from_slice(&((16 + 12 * groups.len()) as u32).to_be_bytes());
+    sub.extend_from_slice(&0u32.to_be_bytes());
+    sub.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+    for (a, b, g) in &groups {
+        sub.extend_from_slice(&a.to_be_bytes());
+        sub.extend_from_slice(&b.to_be_bytes());
+        sub.extend_from_slice(&g.to_be_bytes());
+    }
+    let mut table = Vec::new();
+    table.extend_from_slice(&0u16.to_be_bytes());
+    table.extend_from_slice(&2u16.to_be_bytes());
+    // (0, 4) and (3, 10) both point at the one subtable.
+    for (platform, encoding) in [(0u16, 4u16), (3, 10)] {
+        table.extend_from_slice(&platform.to_be_bytes());
+        table.extend_from_slice(&encoding.to_be_bytes());
+        table.extend_from_slice(&20u32.to_be_bytes());
+    }
+    table.extend_from_slice(&sub);
+    // Append the new table and point the directory at it.
+    let mut out = bytes.to_vec();
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    let offset = out.len() as u32;
+    out.extend_from_slice(&table);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    let checksum = table
+        .chunks(4)
+        .map(|c| {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            u32::from_be_bytes(w)
+        })
+        .fold(0u32, |a, b| a.wrapping_add(b));
+    let n = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let mut patched = false;
+    for i in 0..n {
+        let rec = 12 + 16 * i;
+        if rec + 16 > bytes.len() {
+            return None;
+        }
+        if &out[rec..rec + 4] == b"cmap" {
+            out[rec + 4..rec + 8].copy_from_slice(&checksum.to_be_bytes());
+            out[rec + 8..rec + 12].copy_from_slice(&offset.to_be_bytes());
+            out[rec + 12..rec + 16].copy_from_slice(&(table.len() as u32).to_be_bytes());
+            patched = true;
+        }
+    }
+    patched.then(|| SearchFont { data: Arc::new(out), canon })
+}
+
+/// The font for the invisible search text of `text` (see [`SearchFont`]).
+pub fn search_font_for(text: &str) -> Option<Arc<SearchFont>> {
+    static CACHE: std::sync::Mutex<Vec<(usize, Arc<SearchFont>)>> = std::sync::Mutex::new(Vec::new());
+    let bytes = font_for(text, Style::Regular)?;
+    let key = Arc::as_ptr(&bytes) as usize;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, f)) = cache.iter().find(|(k, _)| *k == key) {
+        return Some(f.clone());
+    }
+    let f = Arc::new(one_to_one(&bytes).unwrap_or_else(|| SearchFont { data: bytes.clone(), canon: Default::default() }));
+    cache.push((key, f.clone()));
+    Some(f)
+}
+
 /// Whether the system has a font for this style (handwriting fonts may be
 /// missing on stripped-down Windows editions).
 pub fn has_style(style: Style) -> bool {

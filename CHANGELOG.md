@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.1 (2026-12-06)
+
+### Security (redaction)
+
+- **Drawings under a redaction mark are now cut out, not just covered.** Text drawn as outlines (such as text added with "Add text"), lines, shapes and backgrounds that were only partly inside a mark used to stay whole in the file under the box, and without a box the words stayed visible (the "one days" tail in the compare demo). They are now rebuilt without the part inside the mark: filled shapes are cut exactly at its edge, lines where their stroke would reach into it, and clipping is kept.
+- **Every character whose glyph touches a mark is removed**, not only those with their centre inside or mostly covered.
+- **Content of form XObjects** (common in PDFs printed from browsers and in merged pages) is now really removed: PDFium does not write changes inside a form back, so the old text stayed in the file. Forms touching a mark are opened up onto the page first (same position and clipping), then cut like other content.
+- **Images with transparency**: soft masks, stencil masks and colour keys are rebuilt with the redacted area opaque, so a shape stored in the mask cannot be recovered, and the rest of the picture keeps its transparency (before, the whole picture turned opaque). Without boxes, redacted pixels are white instead of black.
+- **Form fields, links and comments**: deleting a field's widget used to leave the field and its value in the form; fields, pop-ups and replies that pointed at deleted annotations are now removed or cleared too.
+- **Redact by search** also replaces the text in document properties, XMP metadata, bookmarks, comments and other strings, and deletes comments and links that mention it.
+- Replacement texts (`ActualText`, `Alt`) of marked content that was removed, and those of the matching structure elements, are removed as well. Page thumbnails and private application data (`PieceInfo`) are dropped from redacted files.
+
+### Security (other)
+
+- Signature check: the part of the file left out of a signature's byte range must be exactly the signature value; a forged byte range that skipped other content could be reported as intact.
+- Protecting with only an open password and some restrictions now gets a random owner password; before, the open password was also the owner password, which lifted every restriction for anyone who could open the file.
+- Only web and e-mail links can be opened from a document, and only after confirming.
+
+### Fixed
+
+- Saving (also from the command line and batch, and text export) writes a temporary file in the same folder, flushes it to disk and only then replaces the original.
+- Compression never returns a file that does not open or has lost pages; the original is kept instead.
+- Merge, extract and split keep bookmarks (nested) and links between the copied pages; links to pages left out are removed.
+- Kurdish and Arabic text added to pages (and OCR text) can be copied and searched in other readers: the ToUnicode map gives back the typed letters, and the font is embedded once per document instead of once per text.
+- Long documents: the text of pages far from the view is released while scrolling and while searching, so a 2000-page file no longer keeps hundreds of megabytes.
+
 ## 1.0.0 (2026-12-06)
 
 First release.

@@ -62,6 +62,20 @@ impl Mode {
 
 const SWATCHES: [[u8; 3]; 7] = [[255, 214, 0], [255, 120, 80], [230, 57, 70], [46, 160, 90], [40, 120, 230], [140, 80, 200], [30, 30, 30]];
 
+/// Whether a link from a document may be offered for opening (after the user
+/// clicks it and confirms): web pages and e-mail only. Anything else
+/// (file:, javascript:, UNC paths, custom protocol handlers) is never handed
+/// to Windows.
+pub fn openable_link(uri: &str) -> bool {
+    let u = uri.trim();
+    if u.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = u.to_lowercase();
+    let web = (lower.starts_with("http://") || lower.starts_with("https://")) && lower.len() > lower.find("//").unwrap_or(0) + 2;
+    web || (lower.starts_with("mailto:") && lower.len() > 7)
+}
+
 fn tool_button(ui: &mut Ui, active: bool, tool: Tool) -> bool {
     let p = pal(ui);
     let text = RichText::new(tool.icon().with(tool.label())).size(13.0).color(if active { p.accent } else { p.text });
@@ -461,6 +475,7 @@ impl App {
                         }
                         if ui.add_enabled(n > 0, egui::Button::new(Icon::DELETE.with("Clear marks")).min_size(vec2(0.0, 28.0))).clicked() {
                             self.docs[i].marks.clear();
+                            self.docs[i].redact_terms.clear();
                         }
                         if widgets::primary_button(ui, &format!("Apply redaction ({n})"), n > 0).clicked() {
                             self.dialog = Some(Dialog::RedactApply { fill_black: true });
@@ -890,7 +905,13 @@ impl App {
                         return;
                     }
                     if let Some((hits, data, v)) = r {
-                        d.data.insert(pg, (v, data));
+                        // Keep the text only of pages with hits (needed to
+                        // draw them): keeping every page of a large file
+                        // costs hundreds of megabytes. Other pages load
+                        // their text again when shown.
+                        if !hits.is_empty() || d.data.contains_key(&pg) {
+                            d.data.insert(pg, (v, data));
+                        }
                         for (a, b) in hits {
                             d.search.hits.push((pg, a, b));
                         }
@@ -1075,6 +1096,25 @@ impl App {
             move |app, r| {
                 if let (Some(d), Some((v, data))) = (app.docs.iter_mut().find(|d| d.id == id), r) {
                     d.data.insert(page, (v, Arc::new(data)));
+                    // Scrolling through a long file must not keep the text of
+                    // every page: drop pages far away (they load again when
+                    // shown), except those with search hits.
+                    if d.data.len() > 96 {
+                        let hits: std::collections::HashSet<usize> = d.search.hits.iter().map(|h| h.0).collect();
+                        let mut dropped = Vec::new();
+                        for (p, (_, data)) in d.data.iter_mut() {
+                            if p.abs_diff(page) > 32 && !hits.contains(p) && !data.light {
+                                // Keep comments, links and fields (the comments
+                                // list needs them); drop the characters.
+                                let mut light = (**data).clone();
+                                light.chars = Vec::new();
+                                light.light = true;
+                                *data = Arc::new(light);
+                                dropped.push(*p);
+                            }
+                        }
+                        d.data_asked.retain(|(p, _)| !dropped.contains(p));
+                    }
                 }
             },
         );
@@ -1183,8 +1223,7 @@ impl App {
                     }
                 }
                 LinkTarget::Uri(u) => {
-                    let lower = u.to_lowercase();
-                    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+                    if openable_link(&u) {
                         self.dialog = Some(Dialog::OpenLink(u));
                     } else {
                         self.toast(format!("Links of this kind are not opened: {u}"), true);

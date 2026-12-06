@@ -2,6 +2,7 @@
 //! bytes of a file (lopdf), and is tested on its own.
 
 pub mod annot;
+pub mod clip;
 pub mod compare;
 pub mod compress;
 pub mod convert;
@@ -152,12 +153,14 @@ fn add_invisible_lines(
     style: &TextStyle,
 ) -> Result<(), String> {
     let all: String = o.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
-    let font = if textdraw::is_win_ansi(&all) {
-        doc.standard_font("Helvetica")
+    let (font, search_font) = if textdraw::is_win_ansi(&all) {
+        (doc.standard_font("Helvetica"), None)
     } else {
-        textdraw::font_for(&all, Style::Regular).and_then(|bytes| doc.load_font(&bytes, true))
+        let sf = textdraw::search_font_for(&all);
+        (sf.as_ref().and_then(|f| doc.load_font(&f.data, true)), sf)
     };
     let Some(font) = font else { return Ok(()) };
+    let canon = |t: &str| search_font.as_ref().map(|f| f.canonical(t)).unwrap_or_else(|| t.to_string());
     for line in &o.lines {
         if line.text.trim().is_empty() || line.width <= 0.0 {
             continue;
@@ -168,6 +171,7 @@ fn add_invisible_lines(
                 if x1 - x0 <= 0.0 {
                     continue;
                 }
+                let word = &canon(word);
                 let mut obj = doc.new_text(&font, style.size, word)?;
                 obj.set_text_render_mode(crate::pdfium::ffi::TEXT_RENDER_INVISIBLE);
                 let natural = obj.bounds().map(|b| b.width()).unwrap_or(0.0);
@@ -184,7 +188,7 @@ fn add_invisible_lines(
             }
             continue;
         }
-        let mut obj = doc.new_text(&font, style.size, &textdraw::visual_order(&line.text))?;
+        let mut obj = doc.new_text(&font, style.size, &canon(&textdraw::visual_order(&line.text)))?;
         obj.set_text_render_mode(crate::pdfium::ffi::TEXT_RENDER_INVISIBLE);
         // Natural width of the invisible text, to stretch it over the outlines.
         let natural = obj.bounds().map(|b| b.width()).unwrap_or(0.0);
@@ -320,6 +324,140 @@ mod tests {
         assert!(text.contains("پسوولەی فرۆشتن"), "text: {text}");
         assert!(text.contains("Page 1 of 2"));
         assert!(text.contains("Original"));
+    }
+
+    /// Parses the bfchar / bfrange entries of a ToUnicode CMap. Where entries
+    /// overlap, `last_wins` picks the later one (readers differ).
+    fn parse_cmap(cmap: &str, last_wins: bool) -> std::collections::HashMap<u32, String> {
+        let hex = |s: &str| u32::from_str_radix(s.trim_matches(|c| c == '<' || c == '>'), 16).unwrap_or(u32::MAX);
+        let utf16 = |s: &str| {
+            let h = s.trim_matches(|c| c == '<' || c == '>');
+            let units: Vec<u16> = (0..h.len() / 4).map(|i| u16::from_str_radix(&h[i * 4..i * 4 + 4], 16).unwrap()).collect();
+            String::from_utf16_lossy(&units)
+        };
+        let mut map = std::collections::HashMap::new();
+        let mut put = |code: u32, v: String| {
+            if last_wins {
+                map.insert(code, v);
+            } else {
+                map.entry(code).or_insert(v);
+            }
+        };
+        let mut mode = "";
+        for line in cmap.lines() {
+            let l = line.trim();
+            let p: Vec<&str> = l.split_whitespace().collect();
+            if l.ends_with("beginbfchar") {
+                mode = "char";
+            } else if l.ends_with("beginbfrange") {
+                mode = "range";
+            } else if l.starts_with("endbf") {
+                mode = "";
+            } else if mode == "char" && p.len() == 2 {
+                put(hex(p[0]), utf16(p[1]));
+            } else if mode == "range" && p.len() >= 3 && p[2].starts_with('[') {
+                let a = hex(p[0]);
+                for (k, item) in p[2..].iter().enumerate() {
+                    let item = item.trim_matches(|c| c == '[' || c == ']');
+                    if !item.is_empty() {
+                        put(a + k as u32, utf16(item));
+                    }
+                }
+            } else if mode == "range" && p.len() == 3 {
+                let (a, b) = (hex(p[0]), hex(p[1]));
+                let start: Vec<u16> = utf16(p[2]).encode_utf16().collect();
+                for (k, code) in (a..=b).enumerate() {
+                    let mut u = start.clone();
+                    *u.last_mut().unwrap() += k as u16;
+                    put(code, String::from_utf16_lossy(&u));
+                }
+            }
+        }
+        map
+    }
+
+    /// The text of each BT..ET block of page 1, decoded only through the
+    /// fonts' ToUnicode maps, as another reader would.
+    fn decode_with_to_unicode(bytes: &[u8], last_wins: bool) -> Vec<String> {
+        let l = lopdf::Document::load_mem(bytes).unwrap();
+        let (_, pid) = l.get_pages().into_iter().next().unwrap();
+        let fonts = l.get_page_fonts(pid).unwrap();
+        let content = lopdf::content::Content::decode(&l.get_page_content(pid).unwrap()).unwrap();
+        let mut font = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
+        for op in &content.operations {
+            match op.operator.as_str() {
+                "Tf" => font = op.operands[0].as_name().unwrap().to_vec(),
+                "BT" => lines.push(String::new()),
+                "Tj" | "TJ" => {
+                    let f = fonts.get(&font).expect("font");
+                    let tu = f.get(b"ToUnicode").expect("every added font has a ToUnicode map");
+                    let s = l.get_object(tu.as_reference().unwrap()).unwrap().as_stream().unwrap();
+                    let cm = String::from_utf8_lossy(&s.decompressed_content().unwrap_or(s.content.clone())).to_string();
+                    let map = parse_cmap(&cm, last_wins);
+                    let two = f.get(b"Subtype").unwrap().as_name().unwrap() == b"Type0";
+                    let strings: Vec<Vec<u8>> = match &op.operands[0] {
+                        lopdf::Object::String(b, _) => vec![b.clone()],
+                        lopdf::Object::Array(a) => a.iter().filter_map(|o| o.as_str().ok().map(|b| b.to_vec())).collect(),
+                        _ => vec![],
+                    };
+                    for b in strings {
+                        let codes: Vec<u32> = if two {
+                            b.chunks(2).map(|c| ((c[0] as u32) << 8) | *c.get(1).unwrap_or(&0) as u32).collect()
+                        } else {
+                            b.iter().map(|&c| c as u32).collect()
+                        };
+                        for c in codes {
+                            let u = map.get(&c).unwrap_or_else(|| panic!("code {c:04X} has no ToUnicode entry"));
+                            lines.last_mut().unwrap().push_str(u);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    /// Text added in Kurdish and Arabic can be copied and searched in other
+    /// readers: the ToUnicode maps give back the letters typed (not
+    /// presentation forms), whichever way a reader resolves overlapping
+    /// entries, and the font is embedded once.
+    #[test]
+    fn added_rtl_text_has_correct_to_unicode() {
+        let _g = lock();
+        let mut d = Document::new().unwrap();
+        d.new_page(0, 612.0, 792.0).unwrap();
+        let samples = ["ڕاپۆرتی ساڵانە", "مرحبا بالعالم", "ژمارە ١٢٣"];
+        {
+            let mut page = d.page(0).unwrap();
+            for (i, s) in samples.iter().enumerate() {
+                add_text(&d, &mut page, s, 72.0, 700.0 - i as f32 * 60.0, &TextStyle { size: 18.0, ..Default::default() }, true).unwrap();
+            }
+            page.generate_content().unwrap();
+        }
+        let bytes = d.save(false).unwrap();
+        drop(d);
+        let l = lopdf::Document::load_mem(&bytes).unwrap();
+        let font_files = l.objects.values().filter_map(|o| o.as_stream().ok()).filter(|s| s.dict.has(b"Length1")).count();
+        assert_eq!(font_files, 1, "the font must be embedded once, not once per text");
+        // PDFium's extraction.
+        let text = testutil::all_text(&bytes);
+        for s in samples {
+            assert!(text.contains(s), "PDFium text: {text}");
+        }
+        for last_wins in [false, true] {
+            let lines = decode_with_to_unicode(&bytes, last_wins);
+            for s in samples {
+                // Right-to-left text is stored in visual order; readers reorder it.
+                let vis = textdraw::visual_order(s);
+                let rev: String = s.chars().rev().collect();
+                assert!(
+                    lines.iter().any(|l| l.contains(s) || l.contains(&vis) || l.contains(&rev)),
+                    "{s} not decodable (last_wins {last_wins}): {lines:?}"
+                );
+            }
+        }
     }
 
     #[test]

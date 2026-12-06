@@ -636,7 +636,7 @@ impl App {
                                 let path = free_name(&dir, &stem, &suffix, "txt");
                                 let mut b = vec![0xEF, 0xBB, 0xBF];
                                 b.extend_from_slice(t.as_bytes());
-                                std::fs::write(&path, b).map_err(|e| e.to_string())?;
+                                crate::sys::write_atomic(&path, &b).map_err(|e| e.to_string())?;
                                 Ok(format!("Saved {}", file_name(&path)))
                             }
                             BatchOp::Protect => save(&pdf::security::protect(&plain()?, &pw, "", pdf::security::Allow::default())?),

@@ -202,6 +202,188 @@ mod tests {
     use crate::pdf::{self, compress, lowlevel, security};
     use crate::pdfium::{self, Document};
 
+    /// A PDF from object bodies (object i+1 = objs[i]); object 1 is the catalog.
+    fn build(objs: &[String]) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            let o = match o.split_once("stream\n") {
+                Some((dict, rest)) if o.ends_with("\nendstream") => {
+                    let body = &rest[..rest.len() - "\nendstream".len()];
+                    format!("{} /Length {} >>\nstream\n{body}\nendstream", dict.trim_end().trim_end_matches(">>"), body.len())
+                }
+                _ => o.clone(),
+            };
+            out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, o).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        out
+    }
+
+    /// Everything the viewer does with a file it opens.
+    fn open_like_the_viewer(b: &[u8]) {
+        let r = pdf::guarded("hostile", || {
+            if let Ok(mut d) = Document::open(b.to_vec(), "") {
+                if d.form_type() != 0 {
+                    d.init_forms();
+                }
+                let _ = d.outline(5000);
+                let _ = d.signatures();
+                let _ = pdf::digsig::verify(&d, b);
+                for p in 0..d.page_count().min(3) {
+                    let _ = d.page_label(p);
+                    if let Ok(pg) = d.page(p) {
+                        let _ = pg.geom();
+                        let _ = pg.text().map(|t| t.chars().len());
+                        let _ = pg.links();
+                        let _ = pdf::annot::list(&pg);
+                        let _ = pg.fields();
+                        let _ = pg.render(&pdfium::RenderRequest { scale: 0.05, region: None, opts: Default::default() });
+                        let _ = pg.render(&pdfium::RenderRequest { scale: 1.0, region: Some([0, 0, 256, 256]), opts: Default::default() });
+                    }
+                }
+                let _ = pdf::organize::extract(&d, &[0]);
+            }
+            let _ = lowlevel::privacy_report(b);
+            Ok(())
+        });
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    const PAGE: &str = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 3 0 R";
+
+    /// Scripts in a file never run: an open action, page actions and field
+    /// actions that would write into a field leave it as it was.
+    #[test]
+    fn javascript_never_runs() {
+        let _g = pdfium::lock();
+        let js = "/S /JavaScript /JS (this.getField\\('victim'\\).value = 'PWNED'; app.launchURL\\('https://example.invalid/', true\\);)";
+        let objs = vec![
+            format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] /DA (/Helv 12 Tf 0 g) /CO [5 0 R] >> /OpenAction << {js} >> /AA << /WC << {js} >> >> /Names << /JavaScript << /Names [(init) << {js} >>] >> >> >>"),
+            "<< /Type /Pages /Kids [6 0 R] /Count 1 >>".into(),
+            "<< >>\nstream\nBT /F1 12 Tf 72 700 Td (Form) Tj ET\nendstream".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (victim) /V (original) /Rect [72 600 300 620] /P 6 0 R /F 4 /DA (/Helv 12 Tf 0 g) >>".into(),
+            format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (trigger) /V () /Rect [72 500 300 520] /P 6 0 R /F 4 /DA (/Helv 12 Tf 0 g) /AA << /K << {js} >> /F << {js} >> /V << {js} >> /C << {js} >> /Fo << {js} >> /Bl << {js} >> >> >>"),
+            format!("{PAGE} /Annots [4 0 R 5 0 R] /AA << /O << {js} >> /C << {js} >> >> >>"),
+        ];
+        let bytes = build(&objs);
+        let mut d = Document::open(bytes.clone(), "").unwrap();
+        d.init_forms();
+        let fields = pdf::forms::fields(&mut d);
+        let trigger = fields.iter().find(|f| f.name == "trigger").expect("trigger field");
+        pdf::forms::set_text(&mut d, trigger.page, trigger.annot, "typed").unwrap();
+        let fields = pdf::forms::fields(&mut d);
+        let victim = fields.iter().find(|f| f.name == "victim").unwrap();
+        assert_eq!(victim.value, "original", "a script ran");
+        assert!(fields.iter().all(|f| f.value != "PWNED"));
+        open_like_the_viewer(&bytes);
+    }
+
+    /// Launch actions are never turned into something openable, and only
+    /// web and mail links are ever offered (after a click and a question).
+    #[test]
+    fn launch_and_odd_links_are_never_followed() {
+        let _g = pdfium::lock();
+        let link = |a: &str, y: i32| format!("<< /Type /Annot /Subtype /Link /Rect [72 {y} 300 {}] /A << {a} >> >>", y + 20);
+        let objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /Launch /F (C:\\\\Windows\\\\System32\\\\calc.exe) >> >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into(),
+            "<< >>\nstream\nBT /F1 12 Tf 72 700 Td (Links) Tj ET\nendstream".into(),
+            format!("{PAGE} /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] >>"),
+            link("/S /Launch /F (calc.exe) /Win << /F (cmd.exe) /P (/c calc) >>", 600),
+            link("/S /URI /URI (javascript:app.alert\\(1\\))", 560),
+            link("/S /URI /URI (file:///C:/Windows/System32/calc.exe)", 520),
+            link("/S /URI /URI (https://example.com/page)", 480),
+            link("/S /GoToE /T << /R /C /N (evil.pdf) >>", 440),
+            link("/S /ImportData /F (data.fdf)", 400),
+        ];
+        let bytes = build(&objs);
+        let d = Document::open(bytes.clone(), "").unwrap();
+        let links = d.page(0).unwrap().links();
+        let openable: Vec<String> = links
+            .iter()
+            .filter_map(|l| match &l.target {
+                pdfium::LinkTarget::Uri(u) if crate::ui::viewer::openable_link(u) => Some(u.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(openable, vec!["https://example.com/page".to_string()], "{links:?}");
+        for bad in ["javascript:alert(1)", "file:///c:/x.exe", "\\\\server\\share\\x.exe", "C:\\Windows\\calc.exe", "ms-settings:", "http://", "https://a.b/\u{0}x", "search-ms:query=x"] {
+            assert!(!crate::ui::viewer::openable_link(bad), "{bad}");
+        }
+        for good in ["https://example.com", "HTTP://EXAMPLE.COM/a b", "mailto:someone@example.com"] {
+            assert!(crate::ui::viewer::openable_link(good), "{good}");
+        }
+        open_like_the_viewer(&bytes);
+    }
+
+    /// Structures meant to make readers loop, recurse or allocate forever.
+    #[test]
+    fn hostile_structures_do_not_hang_or_crash() {
+        let _g = pdfium::lock();
+        let started = std::time::Instant::now();
+        let content = "<< >>\nstream\nBT /F1 12 Tf 72 700 Td (Hostile) Tj ET\nendstream".to_string();
+        let cases: Vec<Vec<String>> = vec![
+            // Outline items that point at each other in a ring.
+            vec![
+                "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>".into(),
+                "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into(),
+                content.clone(),
+                format!("{PAGE} >>"),
+                "<< /Type /Outlines /First 6 0 R /Last 7 0 R /Count 2 >>".into(),
+                "<< /Title (A) /Parent 5 0 R /Next 7 0 R /First 7 0 R /Dest [4 0 R /Fit] >>".into(),
+                "<< /Title (B) /Parent 5 0 R /Next 6 0 R /Prev 6 0 R /First 6 0 R /Dest [4 0 R /Fit] >>".into(),
+            ],
+            // A page tree that contains itself, and a huge Count.
+            vec![
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [4 0 R 2 0 R 5 0 R] /Count 2147483647 >>".into(),
+                content.clone(),
+                format!("{PAGE} >>"),
+                "<< /Type /Pages /Parent 2 0 R /Kids [2 0 R 5 0 R] /Count 99999999 >>".into(),
+            ],
+            // Absurd page sizes and matrices.
+            vec![
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R] /Count 3 >>".into(),
+                "<< >>\nstream\n1e30 0 0 1e30 0 0 cm 0 0 1 1 re f BT /F1 1e20 Tf 0 0 Td (X) Tj ET\nendstream".into(),
+                format!("{} /MediaBox [0 0 1e30 1e30] >>", PAGE.replace("/MediaBox [0 0 612 792] ", "")),
+                format!("{} /MediaBox [0 0 14400 1] /Rotate 90 >>", PAGE.replace("/MediaBox [0 0 612 792] ", "")),
+                format!("{} /MediaBox [5 5 5 5] /CropBox [-1e9 -1e9 1e9 1e9] /Rotate 45 >>", PAGE.replace("/MediaBox [0 0 612 792] ", "")),
+            ],
+            // Deep nesting in a dictionary and in the content.
+            vec![
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into(),
+                format!("<< >>\nstream\n{}0 0 m 1 1 l S{}\nendstream", "q ".repeat(20000), " Q".repeat(20000)),
+                format!("{PAGE} /Deep {}1{} >>", "[".repeat(5000), "]".repeat(5000)),
+            ],
+            // An annotation whose appearance is a form that draws itself, and
+            // a form XObject that draws itself.
+            vec![
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into(),
+                "<< >>\nstream\n/X1 Do\nendstream".into(),
+                format!("{} /XObject << /X1 6 0 R >> >> /Contents 3 0 R /Annots [5 0 R] >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"),
+                "<< /Type /Annot /Subtype /Square /Rect [0 0 100 100] /AP << /N 6 0 R >> /Popup 5 0 R /IRT 5 0 R >>".into(),
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /X1 6 0 R >> >> >>\nstream\n/X1 Do\nendstream".into(),
+            ],
+        ];
+        for (i, objs) in cases.iter().enumerate() {
+            let t = std::time::Instant::now();
+            eprintln!("case {i}");
+            open_like_the_viewer(&build(objs));
+            assert!(t.elapsed().as_secs() < 20, "case {i} too slow: {:?}", t.elapsed());
+        }
+        assert!(started.elapsed().as_secs() < 60);
+    }
+
     /// Random, truncated and bit-flipped files through every parser:
     /// PDFium, lopdf (hidden information, compress, password) and the
     /// signature checker. Nothing may panic or hang.
@@ -265,3 +447,4 @@ mod tests {
         assert!(started.elapsed().as_secs() < 240, "too slow: {:?}", started.elapsed());
     }
 }
+

@@ -8,7 +8,7 @@
 //! options > Optical character recognition). Arabic has a pack; Kurdish
 //! (Sorani) does not, so Kurdish scans cannot be recognised by Windows.
 
-use super::textdraw::{self, Style};
+use super::textdraw;
 use crate::pdfium::{Document, Font, RenderOpts, RenderRequest, Rgba};
 use windows::core::HSTRING;
 use windows::Globalization::Language;
@@ -119,6 +119,7 @@ pub fn has_text(doc: &Document, page: usize) -> bool {
 pub struct Fonts {
     latin: Option<Font>,
     other: Option<Font>,
+    canon: Option<std::sync::Arc<textdraw::SearchFont>>,
 }
 
 /// Recognises one page and adds invisible text. Returns the number of words.
@@ -154,12 +155,19 @@ pub fn ocr_page(doc: &Document, page: usize, lang: Option<&str>, fonts: &mut Fon
                 *slot = if ansi {
                     doc.standard_font("Helvetica")
                 } else {
-                    textdraw::font_for(&w.text, Style::Regular).and_then(|b| doc.load_font(&b, true))
+                    let sf = textdraw::search_font_for(&w.text);
+                    fonts.canon = sf.clone();
+                    sf.and_then(|f| doc.load_font(&f.data, true))
                 };
             }
             let Some(font) = slot.as_ref() else { continue };
             let size = (hpt * 0.82).max(1.0);
-            let mut obj = doc.new_text(font, size, &textdraw::visual_order(&w.text))?;
+            let shown = textdraw::visual_order(&w.text);
+            let shown = match (&fonts.canon, ansi) {
+                (Some(f), false) => f.canonical(&shown),
+                _ => shown,
+            };
+            let mut obj = doc.new_text(font, size, &shown)?;
             obj.set_text_render_mode(crate::pdfium::ffi::TEXT_RENDER_INVISIBLE);
             let natural = obj.bounds().map(|b| b.width()).unwrap_or(0.0);
             let sx = if natural > 0.1 { wpt / natural } else { 1.0 };

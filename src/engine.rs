@@ -68,6 +68,9 @@ pub struct PageData {
     pub links: Vec<pdfium::Link>,
     pub annots: Vec<crate::pdf::annot::Info>,
     pub fields: Vec<pdfium::Field>,
+    /// The text was dropped to save memory (the rest is kept); load the page
+    /// again before using `chars`.
+    pub light: bool,
 }
 
 /// The open documents (lives on the worker thread).
@@ -274,6 +277,7 @@ impl Store {
             links: p.links(),
             annots: crate::pdf::annot::list(&p),
             fields: if d.doc.has_forms_env() { p.fields() } else { Vec::new() },
+            light: false,
         })
     }
 }
@@ -470,6 +474,42 @@ mod tests {
         let img = render_tile(&s, key).unwrap();
         assert_eq!(img.width, 306);
         assert!(img.pixels[0] < 60, "night mode makes white dark");
+    }
+
+    /// A 2000-page file opens, summarises, searches and renders a thumbnail
+    /// in reasonable time.
+    #[test]
+    fn large_document_stays_fast() {
+        use std::time::Instant;
+        let _g = pdfium::lock();
+        let lines: Vec<String> = (0..30).map(|i| format!("Line {i}: quarterly figures, region north, account {:06}", i * 7919)).collect();
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let pages: Vec<&[&str]> = (0..2000).map(|_| refs.as_slice()).collect();
+        let bytes = text_pdf(&pages);
+        let mut s = Store::default();
+        let t = Instant::now();
+        let id = s.open(bytes, "", None, "big.pdf").unwrap();
+        let open = t.elapsed();
+        let t = Instant::now();
+        let sum = s.summary(id).unwrap();
+        let summary = t.elapsed();
+        assert_eq!(sum.pages.len(), 2000);
+        let t = Instant::now();
+        let opts = crate::pdf::search::Options::default();
+        let mut hits = 0;
+        for pg in 0..2000 {
+            let data = s.page_data(id, pg).unwrap();
+            let prep = crate::pdf::search::prepare(&data.chars, &opts);
+            hits += crate::pdf::search::find(&prep, "account 039595", &opts).len();
+        }
+        let search = t.elapsed();
+        assert_eq!(hits, 2000);
+        let t = Instant::now();
+        let key = TileKey { doc: id, page: 1999, version: s.get(id).unwrap().page_versions[1999], scale_milli: 200, night: false, tile: None };
+        render_tile(&s, key).unwrap();
+        let thumb = t.elapsed();
+        eprintln!("2000 pages: open {open:?}, summary {summary:?}, search {search:?}, thumbnail {thumb:?}");
+        assert!(open.as_secs_f32() < 5.0 && summary.as_secs_f32() < 5.0 && search.as_secs_f32() < 30.0 && thumb.as_secs_f32() < 2.0);
     }
 
     #[test]

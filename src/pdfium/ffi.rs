@@ -23,6 +23,9 @@ pub type FPDF_DEST = Handle;
 pub type FPDF_ACTION = Handle;
 pub type FPDF_LINK = Handle;
 pub type FPDF_SIGNATURE = Handle;
+pub type FPDF_PATHSEGMENT = Handle;
+pub type FPDF_CLIPPATH = Handle;
+pub type FPDF_PAGEOBJECTMARK = Handle;
 pub type FPDF_BOOL = c_int;
 pub type FPDF_WIDESTRING = *const u16;
 pub type FPDF_BYTESTRING = *const c_char;
@@ -208,6 +211,11 @@ pub const FILL_NONE: c_int = 0;
 pub const FILL_ALTERNATE: c_int = 1;
 pub const FILL_WINDING: c_int = 2;
 
+// Path segment types.
+pub const SEGMENT_LINETO: c_int = 0;
+pub const SEGMENT_BEZIERTO: c_int = 1;
+pub const SEGMENT_MOVETO: c_int = 2;
+
 // Action types.
 pub const ACTION_GOTO: c_ulong = 1;
 pub const ACTION_REMOTEGOTO: c_ulong = 2;
@@ -330,10 +338,37 @@ pdfium_api! {
     fn FPDFPath_BezierTo(path: FPDF_PAGEOBJECT, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32) -> FPDF_BOOL;
     fn FPDFPath_Close(path: FPDF_PAGEOBJECT) -> FPDF_BOOL;
     fn FPDFPath_SetDrawMode(path: FPDF_PAGEOBJECT, fill: c_int, stroke: FPDF_BOOL) -> FPDF_BOOL;
+    // Reading paths back (redaction splits drawings at the marked areas).
+    fn FPDFPath_CountSegments(path: FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFPath_GetPathSegment(path: FPDF_PAGEOBJECT, index: c_int) -> FPDF_PATHSEGMENT;
+    fn FPDFPathSegment_GetPoint(seg: FPDF_PATHSEGMENT, x: *mut f32, y: *mut f32) -> FPDF_BOOL;
+    fn FPDFPathSegment_GetType(seg: FPDF_PATHSEGMENT) -> c_int;
+    fn FPDFPathSegment_GetClose(seg: FPDF_PATHSEGMENT) -> FPDF_BOOL;
+    fn FPDFPath_GetDrawMode(path: FPDF_PAGEOBJECT, fill: *mut c_int, stroke: *mut FPDF_BOOL) -> FPDF_BOOL;
+    fn FPDFPageObj_GetStrokeWidth(obj: FPDF_PAGEOBJECT, width: *mut f32) -> FPDF_BOOL;
+    fn FPDFPageObj_GetStrokeColor(obj: FPDF_PAGEOBJECT, r: *mut c_uint, g: *mut c_uint, b: *mut c_uint, a: *mut c_uint) -> FPDF_BOOL;
+    fn FPDFPageObj_GetLineJoin(obj: FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFPageObj_GetLineCap(obj: FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFPageObj_GetDashCount(obj: FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFPageObj_GetDashArray(obj: FPDF_PAGEOBJECT, dash: *mut f32, count: usize) -> FPDF_BOOL;
+    fn FPDFPageObj_GetDashPhase(obj: FPDF_PAGEOBJECT, phase: *mut f32) -> FPDF_BOOL;
+    fn FPDFPageObj_SetDashArray(obj: FPDF_PAGEOBJECT, dash: *const f32, count: usize, phase: f32) -> FPDF_BOOL;
+    fn FPDFPageObj_GetClipPath(obj: FPDF_PAGEOBJECT) -> FPDF_CLIPPATH;
+    fn FPDFPageObj_TransformClipPath(obj: FPDF_PAGEOBJECT, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64);
+    fn FPDFPageObj_CountMarks(obj: FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFPageObj_GetMark(obj: FPDF_PAGEOBJECT, index: c_ulong) -> FPDF_PAGEOBJECTMARK;
+    fn FPDFPageObj_RemoveMark(obj: FPDF_PAGEOBJECT, mark: FPDF_PAGEOBJECTMARK) -> FPDF_BOOL;
+    fn FPDFPageObj_GetMarkedContentID(obj: FPDF_PAGEOBJECT) -> c_int;
+    fn FPDFPageObjMark_GetParamStringValue(mark: FPDF_PAGEOBJECTMARK, key: FPDF_BYTESTRING, buffer: *mut c_void, buflen: c_ulong, out_buflen: *mut c_ulong) -> FPDF_BOOL;
+    fn FPDFPageObjMark_RemoveParam(obj: FPDF_PAGEOBJECT, mark: FPDF_PAGEOBJECTMARK, key: FPDF_BYTESTRING) -> FPDF_BOOL;
+    fn FPDFClipPath_CountPaths(clip: FPDF_CLIPPATH) -> c_int;
+    fn FPDFClipPath_CountPathSegments(clip: FPDF_CLIPPATH, path_index: c_int) -> c_int;
+    fn FPDFClipPath_GetPathSegment(clip: FPDF_CLIPPATH, path_index: c_int, segment_index: c_int) -> FPDF_PATHSEGMENT;
     fn FPDFPageObj_NewImageObj(doc: FPDF_DOCUMENT) -> FPDF_PAGEOBJECT;
     fn FPDFImageObj_SetBitmap(pages: *mut FPDF_PAGE, count: c_int, obj: FPDF_PAGEOBJECT, bitmap: FPDF_BITMAP) -> FPDF_BOOL;
     fn FPDFImageObj_LoadJpegFileInline(pages: *mut FPDF_PAGE, count: c_int, obj: FPDF_PAGEOBJECT, access: *mut FPDF_FILEACCESS) -> FPDF_BOOL;
     fn FPDFImageObj_GetBitmap(obj: FPDF_PAGEOBJECT) -> FPDF_BITMAP;
+    fn FPDFImageObj_GetRenderedBitmap(doc: FPDF_DOCUMENT, page: FPDF_PAGE, obj: FPDF_PAGEOBJECT) -> FPDF_BITMAP;
     fn FPDFImageObj_GetImagePixelSize(obj: FPDF_PAGEOBJECT, w: *mut c_uint, h: *mut c_uint) -> FPDF_BOOL;
     fn FPDFPageObj_NewTextObj(doc: FPDF_DOCUMENT, font: FPDF_BYTESTRING, size: f32) -> FPDF_PAGEOBJECT;
     fn FPDFPageObj_CreateTextObj(doc: FPDF_DOCUMENT, font: FPDF_FONT, size: f32) -> FPDF_PAGEOBJECT;

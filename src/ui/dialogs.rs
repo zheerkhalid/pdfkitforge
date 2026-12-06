@@ -591,6 +591,7 @@ impl App {
                 });
                 if go && !text.trim().is_empty() {
                     let q = text.trim().to_string();
+                    let term = q.clone();
                     let opts = pdf::search::Options { whole_word: *whole_word, ..Default::default() };
                     self.job(
                         move |s| {
@@ -612,6 +613,7 @@ impl App {
                             let n = marks.len();
                             if let Some(d) = app.docs.iter_mut().find(|d| d.id == id) {
                                 d.marks.extend(marks);
+                                d.redact_terms.push((term, opts));
                             }
                             app.toast(if n == 0 { "The text was not found.".to_string() } else { format!("{n} areas marked. Check them, then press Apply redaction.") }, n == 0);
                         },
@@ -624,7 +626,7 @@ impl App {
                 ui.set_width(460.0);
                 let n = self.docs.get(i).map(|d| d.marks.len()).unwrap_or(0);
                 title(ui, "Apply redaction", &format!("{n} marked areas"));
-                widgets::note_card(ui, Icon::WARNING, p.warn, "Text, pictures and drawings under the marks are removed from the file for good. Comments that touch the marks are deleted, and any password is removed. Undo works until you close the document.");
+                widgets::note_card(ui, Icon::WARNING, p.warn, "Text, pictures and drawings under the marks are removed from the file for good. Comments, links and form fields that touch the marks are deleted, text marked by searching is also removed from the properties, bookmarks and comments, and any password is removed. Undo works until you close the document.");
                 ui.add_space(6.0);
                 widgets::checkbox(ui, fill_black, "Draw black boxes where content was removed");
                 ui.add_space(10.0);
@@ -633,9 +635,10 @@ impl App {
                 widgets::button_row(ui, |ui| {
                     if widgets::primary_button(ui, "Remove for good", n > 0).clicked() {
                         let marks = self.docs[i].marks.clone();
+                        let terms = std::mem::take(&mut self.docs[i].redact_terms);
                         self.docs[i].marks.clear();
                         self.transform(id, "Removing the marked content…", move |bytes| {
-                            let (out, rep) = pdf::redact::redact(bytes, "", &marks, fill)?;
+                            let (out, rep) = pdf::redact::redact_with_terms(bytes, "", &marks, fill, &terms)?;
                             if rep.leaks > 0 {
                                 return Err(format!("{} characters could not be removed safely, so nothing was changed.", rep.leaks));
                             }
@@ -645,6 +648,15 @@ impl App {
                             }
                             if rep.objects_removed > 0 {
                                 msg.push_str(&format!(", {} drawings", rep.objects_removed));
+                            }
+                            if rep.paths_cut > 0 {
+                                msg.push_str(&format!(", {} drawings cut", rep.paths_cut));
+                            }
+                            if rep.annots_removed > 0 {
+                                msg.push_str(&format!(", {} comments, links or fields", rep.annots_removed));
+                            }
+                            if rep.metadata_scrubbed > 0 {
+                                msg.push_str(&format!(", {} places in properties, bookmarks or comments", rep.metadata_scrubbed));
                             }
                             msg.push_str(". Checked: no text is left under the boxes.");
                             Ok((out, msg))
@@ -1288,7 +1300,7 @@ impl App {
                     let t = pdf::convert::to_text(&s.get(id)?.doc, &pages)?;
                     let mut bytes = vec![0xEF, 0xBB, 0xBF];
                     bytes.extend_from_slice(t.as_bytes());
-                    std::fs::write(&path, bytes).map_err(|e| e.to_string()).map(|_| path)
+                    crate::sys::write_atomic(&path, &bytes).map_err(|e| e.to_string()).map(|_| path)
                 },
                 |app, r| match r {
                     Ok(p) => app.toast(format!("Text saved to {}", p.display()), false),

@@ -13,7 +13,7 @@ Read, search, comment, fill in, sign, merge, split, reorder, compress, protect, 
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-13.2%20MB-E63946?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-13.5%20MB-E63946?style=for-the-badge" />
 </p>
 
 <p>
@@ -22,7 +22,7 @@ Read, search, comment, fill in, sign, merge, split, reorder, compress, protect, 
   <img alt="Signatures" src="https://img.shields.io/badge/digital%20signatures-PAdES-2BD9A0?style=flat-square" />
   <img alt="Encryption" src="https://img.shields.io/badge/encryption-AES--256-2BD9A0?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-2BD9A0?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-56%20passing-2BD9A0?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-84%20passing-2BD9A0?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-E63946?style=flat-square" />
 </p>
 
@@ -40,7 +40,7 @@ Read, search, comment, fill in, sign, merge, split, reorder, compress, protect, 
 ---
 
 > [!NOTE]
-> **First release.** Everything was tested on PDFs that PDFKitForge's own tests generate (invented companies and people, English, Kurdish and Arabic text, forms, encrypted and deliberately damaged files). Digital signatures were checked with OpenSSL, encryption by reopening with the password, redaction by extracting the text again. **Not tested yet:** printing on a real printer, the installer itself, Office conversion on a PC with Office or LibreOffice, and very large or unusual PDFs from the wild. Keep a copy of important files until you trust it.
+> **First release.** Everything was tested on PDFs that PDFKitForge's own tests generate (invented companies and people, English, Kurdish and Arabic text, forms, encrypted and deliberately damaged files). Digital signatures were checked with OpenSSL, encryption by reopening with the password, redaction by extracting the text again, rendering the redacted areas and scanning every decoded stream of the saved file. **Not tested yet:** printing on a real printer, the installer itself, Office conversion on a PC with Office or LibreOffice, and very large or unusual PDFs from the wild. Keep a copy of important files until you trust it.
 
 ## ✨ Features
 
@@ -171,7 +171,7 @@ PDFKitForge works without administrator rights and needs nothing else installed.
 - **OCR** uses the languages whose Windows text-recognition pack is installed (Settings > Time & language > Language & region). Arabic has one. **Kurdish (Sorani) has none**, so Kurdish scans cannot be recognised yet; Kurdish text that is already in a PDF works everywhere else.
 - **Office to PDF** needs Microsoft Office or LibreOffice. Without them, print from any program to *Microsoft Print to PDF*.
 - **Editing existing text** in a PDF is not offered: you can add text, white it out or redact it, but not retype a paragraph that is already there.
-- **Redaction** removes text, picture areas and drawings under the marks, deletes touching comments and removes any password from that copy. It checks afterwards that no text is left under the marks and refuses to save if it finds any.
+- **Redaction** removes everything under the marks from the file: every character whose letter touches a mark, the parts of drawings inside it (text drawn as outlines, lines, shapes, backgrounds are cut at its edge), picture pixels (transparency masks included), and content inside form XObjects. Comments, links and form fields touching a mark are deleted with their values. Text marked by searching is also replaced in the document properties, XMP, bookmarks and comments. The file is rewritten as one clean revision (no earlier versions, thumbnails or private application data), any password is removed from that copy, and it checks afterwards that no text is left under the marks and refuses to save if it finds any. Gradient fills (shadings) only partly inside a mark are kept under the box, since they hold no detail of their own.
 - **Digital signatures** are added as a signed copy. A time stamp from a time-stamp server is not added, and long-term validation data is not embedded. Checking tells you whether the file changed since signing and whether Windows trusts the certificate.
 - **White-out** only covers content; use Redact when something must really be gone.
 - **Permissions** (no printing, no copying) are honoured by most programs but are not real protection; only the password to open encrypts the content.

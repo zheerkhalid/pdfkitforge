@@ -149,6 +149,49 @@ pub fn find(p: &Prepared, query: &str, opts: &Options) -> Vec<(usize, usize)> {
     out
 }
 
+/// Replaces every match of `query` in a plain string (matched the same way
+/// as on pages) with `with`. `None` when there is no match.
+pub fn replace_matches(text: &str, query: &str, opts: &Options, with: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut folded = Vec::with_capacity(chars.len());
+    let mut origin = Vec::with_capacity(chars.len());
+    let mut space = false;
+    let mut buf = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_whitespace() {
+            if !space && !folded.is_empty() {
+                folded.push(' ');
+                origin.push(i);
+            }
+            space = true;
+            continue;
+        }
+        space = false;
+        buf.clear();
+        fold_char(c, opts, &mut buf);
+        for f in buf.chars() {
+            folded.push(f);
+            origin.push(i);
+        }
+    }
+    let hits = find(&Prepared { folded, origin }, query, opts);
+    if hits.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut next = 0;
+    for (a, b) in hits {
+        if a < next {
+            continue;
+        }
+        out.extend(&chars[next..a]);
+        out.push_str(with);
+        next = b + 1;
+    }
+    out.extend(&chars[next.min(chars.len())..]);
+    Some(out)
+}
+
 /// Rectangles covering characters first..=last, one per line.
 pub fn rects(chars: &[TextChar], first: usize, last: usize) -> Vec<PdfRect> {
     let mut out: Vec<PdfRect> = Vec::new();

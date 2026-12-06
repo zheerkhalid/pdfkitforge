@@ -501,12 +501,7 @@ impl App {
 
     /// Writes bytes to a file safely (temporary file, then rename).
     pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let tmp = path.with_extension("pdfkitforge-tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Cannot replace {}: {e}", path.display())
-        })
+        crate::sys::write_atomic(path, bytes).map_err(|e| format!("Cannot write {}: {e}", path.display()))
     }
 
     pub fn save(&mut self, idx: usize, save_as: bool) {
