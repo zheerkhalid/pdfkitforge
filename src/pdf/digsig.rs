@@ -540,7 +540,7 @@ pub fn sign(bytes: &[u8], signer: &Signer, opts: &SignOptions) -> Result<Vec<u8>
             index.push(Object::Integer(1));
             data.push(1u8);
             data.extend_from_slice(&(*off as u32).to_be_bytes());
-            data.extend_from_slice(&(id.1 as u16).to_be_bytes());
+            data.extend_from_slice(&id.1.to_be_bytes());
         }
         trailer.set("Type", Object::Name(b"XRef".to_vec()));
         trailer.set("Size", Object::Integer(xref_id as i64 + 1));

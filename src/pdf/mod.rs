@@ -382,7 +382,7 @@ mod tests {
         let l = lopdf::Document::load_mem(bytes).unwrap();
         let (_, pid) = l.get_pages().into_iter().next().unwrap();
         let fonts = l.get_page_fonts(pid).unwrap();
-        let content = lopdf::content::Content::decode(&l.get_page_content(pid).unwrap()).unwrap();
+        let content = lopdf::content::Content::decode(&l.get_page_content(pid)).unwrap();
         let mut font = Vec::new();
         let mut lines: Vec<String> = Vec::new();
         for op in &content.operations {

@@ -250,12 +250,12 @@ fn one_to_one(bytes: &[u8]) -> Option<SearchFont> {
     table.extend_from_slice(&sub);
     // Append the new table and point the directory at it.
     let mut out = bytes.to_vec();
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
     let offset = out.len() as u32;
     out.extend_from_slice(&table);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
     let checksum = table
@@ -528,17 +528,17 @@ pub fn to_content(segs: &[Seg], m: [f32; 6]) -> String {
         match *seg {
             Seg::M(x, y) => {
                 let (x, y) = t(x, y);
-                let _ = write!(s, "{x:.2} {y:.2} m\n");
+                let _ = writeln!(s, "{x:.2} {y:.2} m");
             }
             Seg::L(x, y) => {
                 let (x, y) = t(x, y);
-                let _ = write!(s, "{x:.2} {y:.2} l\n");
+                let _ = writeln!(s, "{x:.2} {y:.2} l");
             }
             Seg::C(a, b, c, d, e, f) => {
                 let (a, b) = t(a, b);
                 let (c, d) = t(c, d);
                 let (e, f) = t(e, f);
-                let _ = write!(s, "{a:.2} {b:.2} {c:.2} {d:.2} {e:.2} {f:.2} c\n");
+                let _ = writeln!(s, "{a:.2} {b:.2} {c:.2} {d:.2} {e:.2} {f:.2} c");
             }
             Seg::Z => s.push_str("h\n"),
         }

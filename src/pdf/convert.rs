@@ -18,11 +18,12 @@ pub fn render_page(doc: &Document, page: usize, dpi: f32) -> Result<image::RgbIm
     let max_px = 12_000.0;
     let scale = scale.min(max_px / p.width().max(p.height()).max(1.0));
     let img = p.render(&RenderRequest { scale, region: None, opts: RenderOpts { annotations: true, printing: true, grayscale: false } })?;
-    let rgb: Vec<u8> = img.pixels.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]).collect();
+    let rgb: Vec<u8> = img.pixels.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
     image::RgbImage::from_raw(img.width, img.height, rgb).ok_or_else(|| "The page image could not be made.".into())
 }
 
 /// Saves pages as images named `<base>-<n>.png` in `dir`. Returns the files.
+#[allow(clippy::too_many_arguments)]
 pub fn to_images(
     doc: &Document,
     pages: &[usize],

@@ -390,11 +390,9 @@ mod tests {
     #[test]
     fn fuzz_damaged_files() {
         let _g = pdfium::lock();
-        let base = vec![
-            crate::demo::report_pdf().unwrap(),
+        let base = [crate::demo::report_pdf().unwrap(),
             crate::demo::form_pdf_bytes("F", &["A", "B"]),
-            security::protect(&crate::demo::invoice_pdf().unwrap(), "pw", "", security::Allow::default()).unwrap(),
-        ];
+            security::protect(&crate::demo::invoice_pdf().unwrap(), "pw", "", security::Allow::default()).unwrap()];
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move || {
             seed ^= seed << 13;
@@ -417,9 +415,9 @@ mod tests {
                 2 => {
                     // Damage the cross-reference area and trailer.
                     let n = b.len();
-                    for i in n.saturating_sub(400)..n {
+                    for x in &mut b[n.saturating_sub(400)..n] {
                         if next() % 7 == 0 {
-                            b[i] = b"0123456789 R obj<<>>/[]"[(next() % 23) as usize];
+                            *x = b"0123456789 R obj<<>>/[]"[(next() % 23) as usize];
                         }
                     }
                 }

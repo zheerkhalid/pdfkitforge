@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.2 (2026-12-19)
+
+### Security
+
+- Updated dependencies: security fixes. lopdf 0.36 → 0.48 (RUSTSEC-2026-0187: deeply nested PDF objects could overflow the stack; PDFKitForge already refused such files before handing them to lopdf, and now lopdf limits the depth itself too) and serde_json 1.0.157 (RUSTSEC-2026-0649, -0650, -0659). Yanked serde and owned_ttf_parser versions replaced.
+
+### Changed
+
+- Code tidied for the current Rust linter (clippy); no change in behaviour.
+
 ## 1.0.1 (2026-12-06)
 
 ### Security (redaction)

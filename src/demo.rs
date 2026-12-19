@@ -135,6 +135,7 @@ fn rect(page: &mut crate::pdfium::Page<'_>, r: PdfRect, color: [u8; 4]) -> Resul
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn text(doc: &Document, page: &mut crate::pdfium::Page<'_>, s: &str, x: f32, top: f32, size: f32, bold: bool, color: [u8; 4], align: Align) -> Result<PdfRect, String> {
     let st = TextStyle {
         size,

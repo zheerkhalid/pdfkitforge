@@ -462,11 +462,10 @@ impl App {
                         if self.docs[i].sum.signatures > 0 && small_button(ui, Icon::SHIELD, "Check signatures").clicked() {
                             self.check_signatures();
                         }
-                        if self.docs[i].sum.has_forms {
-                            if small_button(ui, Icon::FORM, "Flatten form").clicked() {
+                        if self.docs[i].sum.has_forms
+                            && small_button(ui, Icon::FORM, "Flatten form").clicked() {
                                 self.open_dialog("flatten");
                             }
-                        }
                     }
                     Mode::Redact => {
                         let n = self.docs[i].marks.len();

@@ -33,6 +33,12 @@ use super::{apply, concat, invert, lowlevel, search};
 use crate::pdfium::{ffi, Document, ObjKind, PageObject, PathSeg, PdfRect, TextChar};
 use std::collections::HashMap;
 
+/// A new text object (its handle) and the characters it should show:
+/// (character, box, origin).
+type MadeObject = (usize, Vec<(char, PdfRect, (f32, f32))>);
+/// A character of a text object: (character, box, origin, inside a mark).
+type ObjChar = (char, PdfRect, Option<(f32, f32)>, bool);
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     /// Characters deleted (the text that was under the boxes).
@@ -167,7 +173,7 @@ fn index_of(page: &crate::pdfium::Page<'_>, h: usize) -> Option<usize> {
 
 /// Checks that each new object shows the expected characters where they
 /// were; returns the handles of objects that do not.
-fn failed_objects(page: &crate::pdfium::Page<'_>, made: &[(usize, Vec<(char, PdfRect, (f32, f32))>)], rects: &[PdfRect]) -> Result<Vec<usize>, String> {
+fn failed_objects(page: &crate::pdfium::Page<'_>, made: &[MadeObject], rects: &[PdfRect]) -> Result<Vec<usize>, String> {
     let tp = page.text()?;
     let chars = tp.chars();
     let mut found: HashMap<usize, Vec<(char, PdfRect)>> = HashMap::new();
@@ -588,7 +594,7 @@ fn redact_page_inner(doc: &Document, index: usize, rects: &[PdfRect], fill: Opti
 
     // ---- Text: which objects lose characters, and what survives ------------------
     // object handle -> [(char, box, origin, hit)] in reading order
-    let mut per_obj: HashMap<usize, Vec<(char, PdfRect, Option<(f32, f32)>, bool)>> = HashMap::new();
+    let mut per_obj: HashMap<usize, Vec<ObjChar>> = HashMap::new();
     {
         let tp = page.text()?;
         for (i, c) in tp.chars().iter().enumerate() {
@@ -707,7 +713,7 @@ fn redact_page_inner(doc: &Document, index: usize, rects: &[PdfRect], fill: Opti
         };
         // Keep transparency (soft masks, stencil masks) when there is any:
         // the mask is rebuilt from the alpha, so its pixels change too.
-        let with_alpha = all[i].obj.image_pixels_with_alpha(doc, &page).filter(|img| img.pixels.chunks_exact(4).any(|p| p[3] < 255));
+        let with_alpha = all[i].obj.image_pixels_with_alpha(doc, &page).filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] < 255));
         let Some(mut img) = with_alpha.or_else(|| all[i].obj.image_pixels()) else {
             fixes.insert(h, Fix::Remove);
             continue;
@@ -736,8 +742,8 @@ fn redact_page_inner(doc: &Document, index: usize, rects: &[PdfRect], fill: Opti
     // ---- Page-level: replace in place, remove the rest -----------------------------
     let top: Vec<usize> = page.objects().iter().map(|o| o.h as usize).collect();
     let mut work: Vec<(usize, usize)> = top.iter().enumerate().filter(|(_, h)| fixes.contains_key(h)).map(|(i, h)| (i, *h)).collect();
-    work.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    let mut made: Vec<(usize, Vec<(char, PdfRect, (f32, f32))>)> = Vec::new();
+    work.sort_unstable_by_key(|w| std::cmp::Reverse(w.0));
+    let mut made: Vec<MadeObject> = Vec::new();
     for (i, h) in work {
         let original = PageObject::borrowed(top[i] as _);
         let inserted = match fixes.remove(&h) {
@@ -779,7 +785,7 @@ fn redact_page_inner(doc: &Document, index: usize, rects: &[PdfRect], fill: Opti
     // ---- Check rebuilt text; fall back to one object per character ----------------
     if !made.is_empty() {
         let bad = failed_objects(&page, &made, rects)?;
-        let mut singles: Vec<(usize, Vec<(char, PdfRect, (f32, f32))>)> = Vec::new();
+        let mut singles: Vec<MadeObject> = Vec::new();
         for h in &bad {
             let Some(i) = index_of(&page, *h) else { continue };
             let chars = made.iter().find(|m| m.0 == *h).map(|m| m.1.clone()).unwrap_or_default();

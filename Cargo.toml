@@ -1,6 +1,6 @@
 [package]
 name = "pdfkitforge"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "View, organise, annotate, fill, sign, protect, compress, convert and OCR PDF files, offline"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -31,7 +31,7 @@ winreg = "0.52"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Low-level PDF writing: encryption (AES-256), compression, metadata,
 # digital signatures, images to PDF.
-lopdf = { version = "0.36", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 # Text we add to pages: right-to-left ordering and shaping (Kurdish, Arabic),
 # drawn as outlines from the Windows fonts.
 unicode-bidi = "0.3"

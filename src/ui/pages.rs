@@ -309,8 +309,7 @@ impl App {
         let mut swap: Option<(usize, usize)> = None;
         let list_h = (ui.available_height() - 110.0).max(120.0);
         egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-            for k in 0..n {
-                let it = &mut self.merge.items[k];
+            for (k, it) in self.merge.items.iter_mut().enumerate().take(n) {
                 Frame::new().fill(p.card).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {

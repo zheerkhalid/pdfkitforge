@@ -422,7 +422,7 @@ fn render_tile(store: &Store, key: TileKey) -> Result<Rgba, String> {
 
 /// Dark pages: brightness is inverted, colours keep their hue roughly.
 pub fn night(img: &mut Rgba) {
-    for px in img.pixels.chunks_exact_mut(4) {
+    for px in img.pixels.as_chunks_mut::<4>().0 {
         let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
         let l = (r * 30 + g * 59 + b * 11) / 100;
         let nl = 255 - l;

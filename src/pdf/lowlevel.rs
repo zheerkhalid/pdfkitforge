@@ -115,7 +115,7 @@ fn text_string(s: &str) -> Object {
 /// Decodes a PDF text string (PDFDocEncoding, UTF-16BE or UTF-8 with BOM).
 pub fn decode_text(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&units)
     } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(&bytes[3..]).to_string()
@@ -152,7 +152,7 @@ fn dest_array(pid: ObjectId, y: Option<f32>) -> Object {
             Object::Reference(pid),
             Object::Name(b"XYZ".to_vec()),
             Object::Null,
-            Object::Real(y),
+            Object::from(y),
             Object::Null,
         ]),
         None => Object::Array(vec![Object::Reference(pid), Object::Name(b"Fit".to_vec())]),
@@ -958,7 +958,7 @@ fn write_compact_inner(doc: &mut LDoc) -> Result<Vec<u8>, String> {
             packable.push(*id);
         } else {
             entries[id.0 as usize] = (1, out.len() as u64, id.1 as u64);
-            write!(out, "{} {} obj\n", id.0, id.1).map_err(|e| e.to_string())?;
+            writeln!(out, "{} {} obj", id.0, id.1).map_err(|e| e.to_string())?;
             write_obj(&mut out, obj).map_err(|e| e.to_string())?;
             out.extend_from_slice(b"\nendobj\n");
         }
@@ -985,7 +985,7 @@ fn write_compact_inner(doc: &mut LDoc) -> Result<Vec<u8>, String> {
         let mut stream = Stream::new(dict, content);
         let _ = stream.compress();
         entries.push((1, out.len() as u64, 0));
-        write!(out, "{stm_id} 0 obj\n").map_err(|e| e.to_string())?;
+        writeln!(out, "{stm_id} 0 obj").map_err(|e| e.to_string())?;
         write_obj(&mut out, &Object::Stream(stream)).map_err(|e| e.to_string())?;
         out.extend_from_slice(b"\nendobj\n");
     }
@@ -1013,7 +1013,7 @@ fn write_compact_inner(doc: &mut LDoc) -> Result<Vec<u8>, String> {
     }
     let mut stream = Stream::new(dict, data);
     let _ = stream.compress();
-    write!(out, "{xref_id} 0 obj\n").map_err(|e| e.to_string())?;
+    writeln!(out, "{xref_id} 0 obj").map_err(|e| e.to_string())?;
     write_obj(&mut out, &Object::Stream(stream)).map_err(|e| e.to_string())?;
     out.extend_from_slice(b"\nendobj\n");
     write!(out, "startxref\n{xref_offset}\n%%EOF\n").map_err(|e| e.to_string())?;
@@ -1040,67 +1040,6 @@ pub fn raw_dump(bytes: &[u8]) -> Vec<u8> {
         out.push(b'\n');
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pdf::testutil::{all_text, text_pdf};
-    use crate::pdfium::{lock, Document};
-
-    #[test]
-    fn compact_writer_round_trips() {
-        let _g = lock();
-        let bytes = text_pdf(&[&["Alpha"], &["Beta"]]);
-        let mut doc = load(&bytes).unwrap();
-        let compact = write_compact(&mut doc).unwrap();
-        // Readable by PDFium and lopdf.
-        let t = all_text(&compact);
-        assert!(t.contains("Alpha") && t.contains("Beta"));
-        assert!(load(&compact).is_ok());
-        assert!(String::from_utf8_lossy(&compact).contains("/ObjStm"));
-        let pd = Document::open(compact, "").unwrap();
-        assert_eq!(pd.page_count(), 2);
-    }
-
-    #[test]
-    fn info_write_and_scrub() {
-        let _g = lock();
-        let bytes = text_pdf(&[&["Body"]]);
-        let mut vals = BTreeMap::new();
-        vals.insert("Author".to_string(), "ژیر خالید".to_string());
-        vals.insert("Title".to_string(), "Quarterly report".to_string());
-        let with = write_info(&bytes, &vals).unwrap();
-        let doc = Document::open(with.clone(), "").unwrap();
-        assert_eq!(doc.meta("Author"), "ژیر خالید");
-        assert_eq!(doc.meta("Title"), "Quarterly report");
-        let rep = privacy_report(&with).unwrap();
-        assert_eq!(rep.info.get("Author").map(|s| s.as_str()), Some("ژیر خالید"));
-        let clean = scrub(&with, Scrub::default()).unwrap();
-        let doc = Document::open(clean.clone(), "").unwrap();
-        assert_eq!(doc.meta("Author"), "");
-        assert!(privacy_report(&clean).unwrap().info.is_empty());
-        assert!(all_text(&clean).contains("Body"));
-    }
-
-    #[test]
-    fn deep_nesting_is_refused_before_parsing() {
-        let deep = format!("%PDF-1.7\n1 0 obj\n<< /Deep {}1{} >>\nendobj\n", "[".repeat(5000), "]".repeat(5000));
-        assert!(nesting_depth(deep.as_bytes()) >= 5000);
-        assert!(load(deep.as_bytes()).is_err());
-        // Brackets in strings, comments and streams do not count.
-        let s = b"<< /A [1 2] /S ([[[[ \\) (( ))) % [[[[\n>> stream\n[[[[[[[[\nendstream";
-        assert_eq!(nesting_depth(s), 2);
-        let normal = crate::pdf::testutil::text_pdf(&[&["A [bracket] (x)"]]);
-        assert!(nesting_depth(&normal) < 5);
-        assert!(load(&normal).is_ok());
-    }
-
-    #[test]
-    fn garbage_does_not_panic() {
-        assert!(load(b"%PDF-1.4\n1 0 obj << /Type /Catalog").is_err());
-        assert!(load(b"").is_err());
-    }
 }
 
 /// Serialises one object (lopdf keeps its writer private).
@@ -1181,4 +1120,65 @@ fn write_dict(out: &mut Vec<u8>, d: &Dictionary) -> std::io::Result<()> {
     }
     out.extend_from_slice(b">>");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf::testutil::{all_text, text_pdf};
+    use crate::pdfium::{lock, Document};
+
+    #[test]
+    fn compact_writer_round_trips() {
+        let _g = lock();
+        let bytes = text_pdf(&[&["Alpha"], &["Beta"]]);
+        let mut doc = load(&bytes).unwrap();
+        let compact = write_compact(&mut doc).unwrap();
+        // Readable by PDFium and lopdf.
+        let t = all_text(&compact);
+        assert!(t.contains("Alpha") && t.contains("Beta"));
+        assert!(load(&compact).is_ok());
+        assert!(String::from_utf8_lossy(&compact).contains("/ObjStm"));
+        let pd = Document::open(compact, "").unwrap();
+        assert_eq!(pd.page_count(), 2);
+    }
+
+    #[test]
+    fn info_write_and_scrub() {
+        let _g = lock();
+        let bytes = text_pdf(&[&["Body"]]);
+        let mut vals = BTreeMap::new();
+        vals.insert("Author".to_string(), "ژیر خالید".to_string());
+        vals.insert("Title".to_string(), "Quarterly report".to_string());
+        let with = write_info(&bytes, &vals).unwrap();
+        let doc = Document::open(with.clone(), "").unwrap();
+        assert_eq!(doc.meta("Author"), "ژیر خالید");
+        assert_eq!(doc.meta("Title"), "Quarterly report");
+        let rep = privacy_report(&with).unwrap();
+        assert_eq!(rep.info.get("Author").map(|s| s.as_str()), Some("ژیر خالید"));
+        let clean = scrub(&with, Scrub::default()).unwrap();
+        let doc = Document::open(clean.clone(), "").unwrap();
+        assert_eq!(doc.meta("Author"), "");
+        assert!(privacy_report(&clean).unwrap().info.is_empty());
+        assert!(all_text(&clean).contains("Body"));
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_before_parsing() {
+        let deep = format!("%PDF-1.7\n1 0 obj\n<< /Deep {}1{} >>\nendobj\n", "[".repeat(5000), "]".repeat(5000));
+        assert!(nesting_depth(deep.as_bytes()) >= 5000);
+        assert!(load(deep.as_bytes()).is_err());
+        // Brackets in strings, comments and streams do not count.
+        let s = b"<< /A [1 2] /S ([[[[ \\) (( ))) % [[[[\n>> stream\n[[[[[[[[\nendstream";
+        assert_eq!(nesting_depth(s), 2);
+        let normal = crate::pdf::testutil::text_pdf(&[&["A [bracket] (x)"]]);
+        assert!(nesting_depth(&normal) < 5);
+        assert!(load(&normal).is_ok());
+    }
+
+    #[test]
+    fn garbage_does_not_panic() {
+        assert!(load(b"%PDF-1.4\n1 0 obj << /Type /Catalog").is_err());
+        assert!(load(b"").is_err());
+    }
 }

@@ -183,6 +183,7 @@ pub fn add_ink(page: &mut Page<'_>, strokes: &[Vec<(f32, f32)>], color: Rgba8, w
 }
 
 /// A rectangle, ellipse, line or arrow from `from` to `to`.
+#[allow(clippy::too_many_arguments)]
 pub fn add_shape(
     page: &mut Page<'_>,
     shape: Shape,
@@ -258,6 +259,7 @@ pub fn add_shape(
 
 /// A text box (FreeText annotation). The appearance is drawn from outlines
 /// so every script shows correctly; the text itself is kept in /Contents.
+#[allow(clippy::too_many_arguments)]
 pub fn add_text_box(
     page: &mut Page<'_>,
     x: f32,

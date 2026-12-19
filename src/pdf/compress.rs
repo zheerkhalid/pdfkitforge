@@ -55,7 +55,7 @@ fn mul(a: M, b: M) -> M {
 fn num(o: &Object) -> f32 {
     match o {
         Object::Integer(i) => *i as f32,
-        Object::Real(r) => *r,
+        Object::Real(r) => *r as f32,
         _ => 0.0,
     }
 }
@@ -273,7 +273,7 @@ pub fn compress(bytes: &[u8], opts: &Options) -> Result<Outcome, String> {
         let mut sizes: HashMap<ObjectId, (f32, f32)> = HashMap::new();
         for (_, pid) in doc.get_pages() {
             let res = resources_of(&doc, pid);
-            let content = doc.get_page_content(pid).unwrap_or_default();
+            let content = doc.get_page_content(pid);
             walk_content(&doc, &content, &res, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, &mut sizes);
         }
         let mut changed = 0;

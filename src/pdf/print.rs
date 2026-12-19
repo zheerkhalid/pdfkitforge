@@ -148,7 +148,7 @@ pub fn print(doc: &Document, job: &Job, title: &str, fit: Fit, grayscale: bool, 
                 let img = if turn { rotate_cw(&img) } else { img };
                 // RGBA -> BGRA bottom-up DIB (negative height = top-down).
                 let mut bgra = img.pixels.clone();
-                for px in bgra.chunks_exact_mut(4) {
+                for px in bgra.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
                 let bmi = BITMAPINFO {

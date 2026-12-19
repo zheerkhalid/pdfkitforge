@@ -102,7 +102,7 @@ pub fn watermark(doc: &Document, pages: &[usize], wm: &Watermark) -> Result<(), 
         if let Some(img) = &image {
             // Opacity is baked into the pixels' alpha.
             let mut img = img.clone();
-            for px in img.pixels.chunks_exact_mut(4) {
+            for px in img.pixels.as_chunks_mut::<4>().0 {
                 px[3] = ((px[3] as u32 * alpha as u32) / 255) as u8;
             }
             let w = bbox.width() * wm.image_scale.clamp(0.05, 1.0);

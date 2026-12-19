@@ -82,7 +82,7 @@ fn engine(lang: Option<&str>) -> Result<OcrEngine, String> {
 pub fn recognize(img: &Rgba, lang: Option<&str>) -> Result<Vec<Line>, String> {
     let eng = engine(lang)?;
     let mut bgra = img.pixels.clone();
-    for p in bgra.chunks_exact_mut(4) {
+    for p in bgra.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
     let run = || -> windows::core::Result<Vec<Line>> {

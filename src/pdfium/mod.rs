@@ -438,7 +438,7 @@ impl Document {
     /// The permission bits (-1 / all set when there are no restrictions).
     pub fn permissions(&self) -> u32 {
         // SAFETY: valid handle.
-        unsafe { (api().FPDF_GetDocPermissions)(self.h) as u32 }
+        unsafe { (api().FPDF_GetDocPermissions)(self.h) }
     }
 
     /// The revision of the standard security handler, or -1 when not encrypted.
@@ -884,7 +884,7 @@ impl Bitmap {
             for y in 0..img.height as usize {
                 let row = std::slice::from_raw_parts_mut(buf.add(y * stride), img.width as usize * 4);
                 let src = &img.pixels[y * img.width as usize * 4..(y + 1) * img.width as usize * 4];
-                for (d, s) in row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                for (d, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
@@ -915,20 +915,20 @@ impl Bitmap {
                     // Gray
                     1 => {
                         let row = std::slice::from_raw_parts(buf.add(y * stride), w);
-                        for (d, &g) in dst.chunks_exact_mut(4).zip(row) {
+                        for (d, &g) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row) {
                             d.copy_from_slice(&[g, g, g, 255]);
                         }
                     }
                     // BGR
                     2 => {
                         let row = std::slice::from_raw_parts(buf.add(y * stride), w * 3);
-                        for (d, s) in dst.chunks_exact_mut(4).zip(row.chunks_exact(3)) {
+                        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<3>().0) {
                             d.copy_from_slice(&[s[2], s[1], s[0], 255]);
                         }
                     }
                     _ => {
                         let row = std::slice::from_raw_parts(buf.add(y * stride), w * 4);
-                        for (d, s) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
                             let a = if format == BITMAP_BGRX { 255 } else { s[3] };
                             if rgba_order {
                                 d.copy_from_slice(&[s[0], s[1], s[2], a]);
@@ -1558,7 +1558,7 @@ impl<'d> Page<'d> {
             }
         }
         let mut img = bmp.to_rgba(true);
-        for p in img.pixels.chunks_exact_mut(4) {
+        for p in img.pixels.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         Ok(img)
