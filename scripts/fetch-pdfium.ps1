@@ -5,6 +5,10 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $tag = "chromium/8125"
+# SHA-256 of pdfium-win-x64.tgz for that tag (GitHub's published digest). A
+# download that differs is refused, so the DLL packed into PDFKitForge.exe is
+# always this exact build.
+$sha256 = "9a964261760cff52570aabf038ab346d3a5034dd8b30d0d5fe8861235d356b8b"
 $url = "https://github.com/bblanchon/pdfium-binaries/releases/download/$tag/pdfium-win-x64.tgz"
 $dest = Join-Path $root "third_party\pdfium"
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("pdfium-" + [guid]::NewGuid())
@@ -13,6 +17,8 @@ try {
     $tgz = Join-Path $tmp "pdfium.tgz"
     Write-Host "Downloading $url"
     Invoke-WebRequest -Uri $url -OutFile $tgz -UseBasicParsing
+    $got = (Get-FileHash -Algorithm SHA256 $tgz).Hash.ToLowerInvariant()
+    if ($got -ne $sha256) { throw "PDFium download has SHA-256 ${got}, expected ${sha256}: refusing it" }
     tar -xzf $tgz -C $tmp
     if ($LASTEXITCODE -ne 0) { throw "tar failed" }
     New-Item -ItemType Directory -Force $dest | Out-Null
