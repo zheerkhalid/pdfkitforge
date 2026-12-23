@@ -1,6 +1,6 @@
 [package]
 name = "pdfkitforge"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 description = "View, organise, annotate, fill, sign, protect, compress, convert and OCR PDF files, offline"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -35,8 +35,8 @@ lopdf = { version = "0.48", default-features = false }
 # Text we add to pages: right-to-left ordering and shaping (Kurdish, Arabic),
 # drawn as outlines from the Windows fonts.
 unicode-bidi = "0.3"
-rustybuzz = "0.20"
-ttf-parser = "0.25"
+harfrust = "0.16.2"
+skrifa = "0.50"
 unicode-normalization = "0.1"
 # Text comparison.
 similar = "2"

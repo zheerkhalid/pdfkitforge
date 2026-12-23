@@ -5,12 +5,14 @@
 //! The 14 standard PDF fonts only cover Western European letters, and PDF
 //! viewers do not shape text, so Kurdish or Arabic written with them would
 //! come out backwards and with unjoined letters. Instead the text is ordered
-//! with the Unicode bidirectional algorithm, shaped with HarfBuzz (rustybuzz)
+//! with the Unicode bidirectional algorithm, shaped with HarfBuzz rules (harfrust)
 //! using the Windows fonts, and drawn as vector outlines. The words stay sharp
 //! at any zoom and print exactly as shown; where search matters an invisible
 //! text layer is added on top (see `stamp::add_text`).
 
-use rustybuzz::ttf_parser;
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::prelude::{LocationRef, Size};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use unicode_bidi::BidiInfo;
@@ -143,8 +145,9 @@ pub fn font_for(text: &str, style: Style) -> Option<Arc<Vec<u8>>> {
         if first.is_none() {
             first = Some(bytes.clone());
         }
-        if let Ok(face) = ttf_parser::Face::parse(&bytes, 0) {
-            if text.chars().filter(|c| !c.is_whitespace()).all(|c| face.glyph_index(c).is_some()) {
+        if let Ok(face) = FontRef::from_index(&bytes, 0) {
+            let map = face.charmap();
+            if text.chars().filter(|c| !c.is_whitespace()).all(|c| has_glyph(&map, c)) {
                 return Some(bytes);
             }
         }
@@ -182,21 +185,16 @@ fn one_to_one(bytes: &[u8]) -> Option<SearchFont> {
     if bytes.len() < 12 || (bytes[..4] != [0, 1, 0, 0] && &bytes[..4] != b"true") {
         return None;
     }
-    let face = ttf_parser::Face::parse(bytes, 0).ok()?;
-    let cmap = face.tables().cmap?;
-    let mut all: BTreeMap<u32, u16> = BTreeMap::new();
-    for sub in cmap.subtables {
-        if !sub.is_unicode() {
-            continue;
-        }
-        sub.codepoints(|cp| {
-            if let Some(g) = sub.glyph_index(cp) {
-                if g.0 != 0 {
-                    all.entry(cp).or_insert(g.0);
-                }
-            }
-        });
+    let face = FontRef::from_index(bytes, 0).ok()?;
+    let map = face.charmap();
+    if map.is_symbol() {
+        return None;
     }
+    let all: BTreeMap<u32, u16> = map
+        .mappings()
+        .filter_map(|(cp, g)| Some((cp, u16::try_from(g.to_u32()).ok()?)))
+        .filter(|&(_, g)| g != 0)
+        .collect();
     if all.is_empty() {
         return None;
     }
@@ -316,7 +314,7 @@ struct Pen<'a> {
     last: (f32, f32),
 }
 
-impl ttf_parser::OutlineBuilder for Pen<'_> {
+impl OutlinePen for Pen<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         let p = (self.dx + x * self.scale, self.dy + y * self.scale);
         self.out.push(Seg::M(p.0, p.1));
@@ -364,30 +362,73 @@ struct Run {
     start: usize,
 }
 
-fn pick_font(faces: &[Option<rustybuzz::Face<'_>>], c: char) -> Option<usize> {
-    faces
-        .iter()
-        .position(|f| f.as_ref().map(|f| f.glyph_index(c).is_some()).unwrap_or(false))
+fn has_glyph(map: &skrifa::charmap::Charmap<'_>, c: char) -> bool {
+    map.map(c).is_some_and(|g| g.to_u32() != 0)
+}
+
+/// One font file, opened for measuring, shaping and drawing.
+struct Face<'a> {
+    map: skrifa::charmap::Charmap<'a>,
+    glyphs: skrifa::outline::OutlineGlyphCollection<'a>,
+    metrics: skrifa::metrics::Metrics,
+    shaper: harfrust::Font,
+}
+
+impl<'a> Face<'a> {
+    fn open(data: &'a Arc<Vec<u8>>) -> Option<Face<'a>> {
+        let font = FontRef::from_index(data, 0).ok()?;
+        // In font units: everything is scaled once, when it is placed.
+        let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+        if metrics.units_per_em == 0 {
+            return None;
+        }
+        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
+        Some(Face {
+            map: font.charmap(),
+            glyphs: font.outline_glyphs(),
+            metrics,
+            shaper: harfrust::Font::new(shared, 0)?,
+        })
+    }
+
+    /// The glyphs of one run: (glyph, byte offset in the run, advance, x
+    /// offset, y offset), in font units and drawing order.
+    fn shape(&self, text: &str, rtl: bool) -> Vec<(u32, usize, i32, i32, i32)> {
+        let mut buf = harfrust::Buffer::new();
+        buf.push_str(text);
+        buf.set_direction(if rtl { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
+        buf.guess_segment_properties();
+        let font = harfrust::ShaperFont::new(&self.shaper);
+        if harfrust::shape(&font, &mut buf, harfrust::ShapeOptions::new()).is_err() {
+            return Vec::new();
+        }
+        buf.glyph_infos()
+            .iter()
+            .zip(buf.glyph_positions())
+            .map(|(i, p)| (i.glyph_id, i.cluster as usize, p.x_advance, p.x_offset, p.y_offset))
+            .collect()
+    }
+}
+
+fn pick_font(faces: &[Option<Face<'_>>], c: char) -> Option<usize> {
+    faces.iter().position(|f| f.as_ref().is_some_and(|f| has_glyph(&f.map, c)))
 }
 
 /// Lays out `text` (lines separated by '\n') at `size` points.
 pub fn layout(text: &str, size: f32, style: Style, align: Align) -> Outline {
     let files = chain(style);
     let datas: Vec<Option<Arc<Vec<u8>>>> = files.iter().map(|f| f.bytes()).collect();
-    let faces: Vec<Option<rustybuzz::Face<'_>>> = datas
-        .iter()
-        .map(|d| d.as_ref().and_then(|d| rustybuzz::Face::from_slice(d, 0)))
-        .collect();
+    let faces: Vec<Option<Face<'_>>> = datas.iter().map(|d| d.as_ref().and_then(Face::open)).collect();
     let mut out = Outline::default();
     let Some(primary) = faces.iter().flatten().next() else {
         out.missing = text.lines().count();
         return out;
     };
-    let upem = primary.units_per_em() as f32;
+    let upem = primary.metrics.units_per_em as f32;
     let scale = size / upem;
-    let asc = primary.ascender() as f32 * scale;
-    let desc = primary.descender() as f32 * scale;
-    let gap = primary.line_gap() as f32 * scale;
+    let asc = primary.metrics.ascent * scale;
+    let desc = primary.metrics.descent * scale;
+    let gap = primary.metrics.leading * scale;
     let line_h = (asc - desc + gap).max(size * 1.1);
 
     struct LaidLine {
@@ -442,23 +483,18 @@ pub fn layout(text: &str, size: f32, style: Style, align: Align) -> Outline {
                     }
                     for p in pieces {
                         let Some(face) = faces[p.font].as_ref() else { continue };
-                        let fscale = size / face.units_per_em() as f32;
-                        let mut buf = rustybuzz::UnicodeBuffer::new();
-                        buf.push_str(&p.text);
-                        buf.set_direction(if p.rtl {
-                            rustybuzz::Direction::RightToLeft
-                        } else {
-                            rustybuzz::Direction::LeftToRight
-                        });
-                        buf.guess_segment_properties();
-                        let shaped = rustybuzz::shape(face, &[], buf);
-                        for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-                            char_x.entry(p.start + info.cluster as usize).or_insert(x);
-                            let gx = x + pos.x_offset as f32 * fscale;
-                            let gy = baseline + pos.y_offset as f32 * fscale;
+                        let fscale = size / face.metrics.units_per_em as f32;
+                        for (glyph, cluster, advance, dx, dy) in face.shape(&p.text, p.rtl) {
+                            char_x.entry(p.start + cluster).or_insert(x);
+                            let gx = x + dx as f32 * fscale;
+                            let gy = baseline + dy as f32 * fscale;
                             let mut pen = Pen { out: &mut segs, scale: fscale, dx: gx, dy: gy, last: (gx, gy) };
-                            face.outline_glyph(ttf_parser::GlyphId(info.glyph_id as u16), &mut pen);
-                            x += pos.x_advance as f32 * fscale;
+                            if let Some(g) = face.glyphs.get(GlyphId::new(glyph)) {
+                                let plain = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+                                // A damaged glyph is left blank.
+                                let _ = g.draw(plain, &mut pen);
+                            }
+                            x += advance as f32 * fscale;
                         }
                     }
                 }

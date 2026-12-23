@@ -14,9 +14,11 @@ use crate::settings::{self, Settings, ThemeChoice};
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke, TextureHandle,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,6 +60,8 @@ pub struct Busy {
     pub title: String,
     pub done: usize,
     pub total: usize,
+    /// Set by the Stop button; only for tasks that look at it.
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 /// Something to do once a document finished opening.
@@ -108,6 +112,12 @@ pub struct App {
     /// The demo view to show once the demo documents are open.
     pub pending_view: Option<String>,
     pub sig_choice: usize,
+    /// Protected files waiting for their password dialog.
+    passwords: VecDeque<PathBuf>,
+    /// A document to show as soon as no dialog is open.
+    show_doc: Option<DocId>,
+    /// The window was asked to close while a long task was running.
+    close_asked: bool,
 }
 
 /// Starts the window.
@@ -196,6 +206,9 @@ impl App {
             ocr_languages: None,
             pending_view: None,
             sig_choice: 0,
+            passwords: VecDeque::new(),
+            show_doc: None,
+            close_asked: false,
         };
         if demo {
             app.start_demo(options.view.as_deref().unwrap_or("viewer"));
@@ -216,11 +229,16 @@ impl App {
 
     /// Runs `work` on the engine thread, then `then` on the window thread.
     pub fn job<R: Send + 'static>(&self, work: impl FnOnce(&mut Store) -> R + Send + 'static, then: impl FnOnce(&mut App, R) + Send + 'static) {
+        self.job_or(work, then, App::task_failed);
+    }
+
+    /// Like `job`; `failed` runs instead of `then` if `work` crashed, so that
+    /// the window never waits for an answer that does not come.
+    fn job_or<R: Send + 'static>(&self, work: impl FnOnce(&mut Store) -> R + Send + 'static, then: impl FnOnce(&mut App, R) + Send + 'static, failed: fn(&mut App)) {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.engine.run(move |s| {
-            let r = work(s);
-            let _ = tx.send(Msg::Call(Box::new(move |app: &mut App| then(app, r))));
+            let _ = tx.send(answer(std::panic::AssertUnwindSafe(|| work(s)), then, failed));
             ctx.request_repaint();
         });
     }
@@ -230,10 +248,28 @@ impl App {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let r = work();
-            let _ = tx.send(Msg::Call(Box::new(move |app: &mut App| then(app, r))));
+            let _ = tx.send(answer(std::panic::AssertUnwindSafe(work), then, App::task_failed));
             ctx.request_repaint();
         });
+    }
+
+    fn task_failed(&mut self) {
+        self.busy = None;
+        self.batch.running = false;
+        self.compare.running = false;
+        self.quitting = false;
+        for d in &mut self.docs {
+            d.pending = 0;
+        }
+        self.toast("That did not work: the file has an unexpected structure.", true);
+    }
+
+    /// Shows the progress window. With `can_stop` it gets a Stop button that
+    /// sets the returned flag.
+    pub fn start_busy(&mut self, title: impl Into<String>, total: usize, can_stop: bool) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.busy = Some(Busy { title: title.into(), done: 0, total, stop: can_stop.then(|| stop.clone()) });
+        stop
     }
 
     /// Sends a progress update from the engine thread.
@@ -242,45 +278,126 @@ impl App {
         let ctx = self.ctx.clone();
         move |title: String, done: usize, total: usize| {
             let _ = tx.send(Msg::Call(Box::new(move |app: &mut App| {
-                app.busy = Some(Busy { title, done, total });
+                if let Some(b) = &mut app.busy {
+                    (b.title, b.done, b.total) = (title, done, total);
+                }
             })));
             ctx.request_repaint();
         }
     }
 
     /// Changes a document with an undo step, then refreshes the window.
-    pub fn edit(&self, id: DocId, pages: Option<Vec<usize>>, done: &'static str, f: impl FnOnce(&mut Document) -> Result<(), String> + Send + 'static) {
+    /// `pages`: the pages that change (None: the page list may change).
+    pub fn edit(&mut self, id: DocId, pages: Option<Vec<usize>>, done: &'static str, f: impl FnOnce(&mut Document) -> Result<(), String> + Send + 'static) {
+        // Counts as changed from now on: closing the window right after a
+        // click must ask, even if the engine has not got to it yet.
+        self.change_starts(id);
+        let moved = pages.is_none();
         self.job(
             move |s| {
                 let r = s.edit(id, pages.as_deref(), f);
                 (r, s.summary(id))
             },
             move |app, (r, sum)| {
-                if let Some(sum) = sum {
-                    app.update_summary(sum);
-                }
+                app.change_ends(id, sum);
                 match r {
-                    Ok(()) if !done.is_empty() => app.toast(done, false),
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if !done.is_empty() {
+                            app.toast(done, false);
+                        }
+                        if moved {
+                            app.drop_marks(id);
+                        }
+                    }
                     Err(e) => app.toast(e, true),
                 }
             },
         );
     }
 
+    fn change_starts(&mut self, id: DocId) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.pending += 1;
+            d.sum.dirty = true;
+        }
+    }
+
+    fn change_ends(&mut self, id: DocId, sum: Option<Summary>) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.pending = d.pending.saturating_sub(1);
+        }
+        if let Some(sum) = sum {
+            self.update_summary(sum);
+        }
+    }
+
+    /// Areas marked for redaction belong to a page number. After pages moved
+    /// they would remove the wrong content, so they are dropped.
+    fn drop_marks(&mut self, id: DocId) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            if !d.marks.is_empty() {
+                d.marks.clear();
+                d.redact_terms.clear();
+                self.toast("The redaction marks were cleared because the pages changed. Mark the areas again.", true);
+            }
+        }
+    }
+
+    /// Puts the text being typed into a form field into the document.
+    pub fn commit_field(&mut self, idx: usize) {
+        let Some(d) = self.docs.get_mut(idx) else { return };
+        let Some(fe) = d.field_edit.take() else { return };
+        if fe.text == fe.before {
+            return;
+        }
+        let id = d.id;
+        self.edit(id, Some(vec![fe.page]), "", move |doc| {
+            // The numbers of the boxes on a page change when one is deleted.
+            let fields = crate::pdf::forms::fields(doc);
+            let on_page = || fields.iter().filter(|f| f.page == fe.page && f.name == fe.name);
+            let annot = on_page().find(|f| f.annot == fe.annot).or(on_page().next()).map(|f| f.annot).ok_or("The form field is gone.")?;
+            crate::pdf::forms::set_text(doc, fe.page, annot, &fe.text)
+        });
+    }
+
+    fn commit_all_fields(&mut self) {
+        for i in 0..self.docs.len() {
+            self.commit_field(i);
+        }
+    }
+
+    /// A field editor that is no longer on screen must not swallow its text.
+    fn commit_hidden_fields(&mut self) {
+        for i in 0..self.docs.len() {
+            let shown = i == self.active && self.tab == Tab::Viewer && !self.presenting && self.docs[i].tool != Tool::Organise;
+            if !shown {
+                self.commit_field(i);
+            }
+        }
+    }
+
     /// Replaces a document with bytes made from its current (unprotected)
     /// bytes, with an undo step.
     pub fn transform(&mut self, id: DocId, title: &str, f: impl FnOnce(Vec<u8>) -> Result<(Vec<u8>, String), String> + Send + 'static) {
-        self.busy = Some(Busy { title: title.to_string(), done: 0, total: 0 });
+        self.transform_pw(id, title, String::new(), f);
+    }
+
+    /// Like `transform`, for results that open with a password.
+    pub fn transform_pw(&mut self, id: DocId, title: &str, password: String, f: impl FnOnce(Vec<u8>) -> Result<(Vec<u8>, String), String> + Send + 'static) {
+        self.start_busy(title, 0, false);
         self.job(
             move |s| {
                 let r = (|| {
-                    let pw = s.get(id)?.password.clone();
+                    let (locked, signed) = s.get(id).map(|d| (d.doc.is_encrypted(), !d.doc.signatures().is_empty()))?;
                     let bytes = s.plain_bytes(id)?;
-                    let (out, msg) = crate::pdf::guarded("Working", || f(bytes))?;
-                    // The result has no password: keep it that way.
-                    let _ = pw;
-                    s.replace(id, out, "")?;
+                    let (out, mut msg) = crate::pdf::guarded("Working", || f(bytes))?;
+                    s.replace(id, out, &password)?;
+                    if locked && !s.get(id)?.doc.is_encrypted() && !msg.contains("Password removed") {
+                        msg.push_str(" The document is no longer protected: set the password again under Tools > Password and permissions.");
+                    }
+                    if signed {
+                        msg.push_str(" Its digital signatures are no longer valid.");
+                    }
                     Ok::<String, String>(msg)
                 })();
                 (r, s.summary(id))
@@ -291,7 +408,10 @@ impl App {
                     app.update_summary(sum);
                 }
                 match r {
-                    Ok(msg) => app.toast(msg, false),
+                    Ok(msg) => {
+                        app.toast(msg, false);
+                        app.drop_marks(id);
+                    }
                     Err(e) => app.toast(e, true),
                 }
             },
@@ -375,9 +495,9 @@ impl App {
 
     /// Opens a PDF from disk (the file is read on the engine thread).
     pub fn open_path(&mut self, path: PathBuf, password: String) {
-        if let Some(i) = self.docs.iter().position(|d| d.sum.path.as_deref().map(|p| same_path(p, &path)).unwrap_or(false)) {
-            self.active = i;
-            self.tab = Tab::Viewer;
+        if let Some(d) = self.docs.iter().find(|d| d.sum.path.as_deref().map(|p| same_path(p, &path)).unwrap_or(false)) {
+            self.show_doc = Some(d.id);
+            self.show_waiting();
             return;
         }
         if Self::is_image(&path) {
@@ -385,7 +505,7 @@ impl App {
             let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default() + ".pdf";
             let p2 = path.clone();
             self.opening += 1;
-            self.job(
+            self.job_or(
                 move |s| {
                     let bytes = crate::pdf::organize::images_to_pdf(&[p2], crate::pdf::organize::ImagePage::FitImage, 0.0)?;
                     let id = s.open(bytes, "", None, &name).map_err(|e| e.to_string())?;
@@ -399,13 +519,15 @@ impl App {
                         Err(e) => app.toast(e, true),
                     }
                 },
+                App::opening_failed,
             );
             return;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         self.opening += 1;
         let p2 = path.clone();
-        self.job(
+        let with_password = !password.is_empty();
+        self.job_or(
             move |s| {
                 let bytes = match std::fs::read(&p2) {
                     Ok(b) => b,
@@ -421,23 +543,31 @@ impl App {
                 app.opening -= 1;
                 match r {
                     Ok(sum) => {
-                        app.settings.touch_recent(&path, 0, sum.pages.len());
+                        app.settings.opened(&path, sum.pages.len());
                         app.add_doc(sum);
                     }
-                    Err(Ok(())) => app.dialog = Some(Dialog::password(path)),
+                    Err(Ok(())) if with_password && app.dialog.is_none() => app.dialog = Some(Dialog::Password { path, pw: String::new(), wrong: true }),
+                    Err(Ok(())) => app.passwords.push_back(path),
                     Err(Err(e)) => {
                         app.toast(e, true);
                         app.after_open = None;
                     }
                 }
             },
+            App::opening_failed,
         );
+    }
+
+    fn opening_failed(&mut self) {
+        self.opening = self.opening.saturating_sub(1);
+        self.after_open = None;
+        self.toast("The file could not be opened: it has an unexpected structure.", true);
     }
 
     /// Opens bytes made in the program (a new, unsaved document).
     pub fn open_bytes(&mut self, bytes: Vec<u8>, name: String) {
         self.opening += 1;
-        self.job(
+        self.job_or(
             move |s| {
                 let id = s.open(bytes, "", None, &name).map_err(|e| e.to_string())?;
                 s.get_mut(id)?.dirty = true;
@@ -450,19 +580,47 @@ impl App {
                     Err(e) => app.toast(e, true),
                 }
             },
+            App::opening_failed,
         );
     }
 
+    /// Goes to the document that was opened last. Not while a dialog is open:
+    /// dialogs work on the document that is shown.
+    fn show_waiting(&mut self) {
+        if self.modal_open() {
+            return;
+        }
+        let Some(id) = self.show_doc.take() else { return };
+        if let Some(i) = self.docs.iter().position(|d| d.id == id) {
+            self.active = i;
+            self.tab = Tab::Viewer;
+        }
+    }
+
     pub fn add_doc(&mut self, sum: Summary) {
+        // The same file asked for twice while it was still loading.
+        if let Some(p) = &sum.path {
+            if let Some(d) = self.docs.iter().find(|d| d.sum.path.as_deref().is_some_and(|q| same_path(p, q))) {
+                self.show_doc = Some(d.id);
+                let id = sum.id;
+                self.engine.run(move |s| s.close(id));
+                self.show_waiting();
+                return;
+            }
+        }
         let page = sum.path.as_deref().and_then(|p| self.settings.recent_page(p)).unwrap_or(0).min(sum.pages.len().saturating_sub(1));
         let mut d = DocView::new(sum, &self.settings);
         d.demo_file = self.demo;
         if page > 0 {
             d.go_to(page);
         }
+        self.show_doc = Some(d.id);
         self.docs.push(d);
-        self.active = self.docs.len() - 1;
-        self.tab = Tab::Viewer;
+        if self.modal_open() {
+            self.after_open = None;
+            return;
+        }
+        self.show_waiting();
         match self.after_open.take() {
             Some(AfterOpen::Dialog(name)) => self.open_dialog(name),
             Some(AfterOpen::Tool(t)) => {
@@ -505,15 +663,16 @@ impl App {
     }
 
     pub fn save(&mut self, idx: usize, save_as: bool) {
-        let Some(d) = self.docs.get(idx) else { return };
         if self.demo {
             self.demo_toast();
             return;
         }
-        let id = d.id;
+        self.commit_field(idx);
+        let Some(d) = self.docs.get(idx) else { return };
+        let (id, name) = (d.id, d.sum.name.clone());
         let target = match (&d.sum.path, save_as) {
             (Some(p), false) => Some(p.clone()),
-            _ => self.ask_save_path(&d.sum.name, "pdf"),
+            _ => self.ask_save_path(&name, "pdf", Some(id)),
         };
         let Some(path) = target else { return };
         self.save_to(id, path, false);
@@ -537,17 +696,31 @@ impl App {
                         let pages = app.docs.iter().find(|d| d.id == id).map(|d| (d.page, d.sum.pages.len())).unwrap_or((0, 0));
                         app.settings.touch_recent(&p, pages.0, pages.1);
                         app.toast(format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), false);
-                        if then_close {
+                        let marks = app.docs.iter().find(|d| d.id == id).map(|d| d.marks.len()).unwrap_or(0);
+                        if marks > 0 {
+                            app.toast(format!("{marks} areas are marked for redaction but not removed yet: the saved file still contains them. Press Apply redaction, then save again."), true);
+                        }
+                        // Not if something was changed while it was being written.
+                        let clean = app.docs.iter().any(|d| d.id == id && !d.sum.dirty);
+                        if then_close && clean {
                             app.close_doc_now(id);
+                        } else if then_close {
+                            app.quitting = false;
                         }
                     }
-                    Err(e) => app.toast(e, true),
+                    Err(e) => {
+                        app.quitting = false;
+                        app.toast(e, true);
+                    }
                 }
             },
         );
     }
 
-    pub fn ask_save_path(&self, name: &str, ext: &str) -> Option<PathBuf> {
+    /// Asks where to save. A file open in another tab is refused: that tab
+    /// would go on showing the old content and could write it back later.
+    /// `own`: the document being saved, which may replace its own file.
+    pub fn ask_save_path(&mut self, name: &str, ext: &str, own: Option<DocId>) -> Option<PathBuf> {
         let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "document".into());
         let mut dlg = rfd::FileDialog::new().set_file_name(format!("{stem}.{ext}"));
         dlg = match ext {
@@ -558,7 +731,16 @@ impl App {
         if let Some(dir) = &self.settings.last_folder {
             dlg = dlg.set_directory(dir);
         }
-        dlg.save_file()
+        let path = dlg.save_file()?;
+        if let Some(name) = self.open_elsewhere(&path, own) {
+            self.toast(format!("{name} is open in another tab. Close it there first, or choose another name."), true);
+            return None;
+        }
+        Some(path)
+    }
+
+    fn open_elsewhere(&self, path: &Path, own: Option<DocId>) -> Option<String> {
+        self.docs.iter().find(|d| Some(d.id) != own && d.sum.path.as_deref().is_some_and(|p| same_path(p, path))).map(|d| d.sum.name.clone())
     }
 
     pub fn ask_folder(&self) -> Option<PathBuf> {
@@ -571,6 +753,7 @@ impl App {
 
     /// Asks before closing a changed document.
     pub fn close_doc(&mut self, idx: usize) {
+        self.commit_field(idx);
         let Some(d) = self.docs.get(idx) else { return };
         if d.sum.dirty && !self.demo {
             self.dialog = Some(Dialog::ConfirmClose { id: d.id, name: d.sum.name.clone(), quit: false });
@@ -600,6 +783,15 @@ impl App {
         }
     }
 
+    /// Closes the open dialog without doing what it asks about.
+    pub fn dismiss_dialog(&mut self) {
+        match self.dialog.take() {
+            Some(Dialog::ConfirmClose { quit: true, .. }) => self.quitting = false,
+            Some(Dialog::Password { .. }) => self.after_open = None,
+            _ => {}
+        }
+    }
+
     fn continue_quit(&mut self) {
         if let Some(d) = self.docs.iter().find(|d| d.sum.dirty) {
             self.dialog = Some(Dialog::ConfirmClose { id: d.id, name: d.sum.name.clone(), quit: true });
@@ -617,7 +809,7 @@ impl App {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.dialog.is_some() || self.about_open
+        self.dialog.is_some() || self.about_open || self.busy.is_some()
     }
 
     // ----------------------------------------------------------------------------------
@@ -831,11 +1023,13 @@ impl App {
             )
         });
         if escape {
-            if self.presenting {
+            if self.busy.is_some() {
+                // Long tasks are stopped with their button, not by accident.
+            } else if self.presenting {
                 self.presenting = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             } else if self.dialog.as_ref().map(|d| d.closable()).unwrap_or(false) {
-                self.dialog = None;
+                self.dismiss_dialog();
             } else if self.about_open {
                 self.about_open = false;
             } else if let Some(d) = self.current_mut() {
@@ -882,19 +1076,19 @@ impl App {
     }
 
     pub fn undo(&mut self, undo: bool) {
+        self.commit_field(self.active);
         let Some(d) = self.current() else { return };
         let id = d.id;
+        self.change_starts(id);
         self.job(
             move |s| {
                 let r = if undo { s.undo(id) } else { s.redo(id) };
                 (r, s.summary(id))
             },
             move |app, (r, sum)| {
-                if let Some(sum) = sum {
-                    app.update_summary(sum);
-                }
+                app.change_ends(id, sum);
                 match r {
-                    Ok(true) => {}
+                    Ok(true) => app.drop_marks(id),
                     Ok(false) => app.toast(if undo { "Nothing to undo." } else { "Nothing to redo." }, false),
                     Err(e) => app.toast(e, true),
                 }
@@ -956,11 +1150,15 @@ impl App {
             match intent {
                 Intent::Open => self.open_path(path, String::new()),
                 Intent::Merge => merge.push(path),
+                Intent::Show => {}
             }
         }
         if !merge.is_empty() {
             self.merge_add(merge);
             self.tab = Tab::Merge;
+        }
+        if self.ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         }
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
@@ -1063,13 +1261,32 @@ impl App {
                         ui.add_space(6.0);
                         ui.add(egui::ProgressBar::new(b.done as f32 / b.total as f32).text(format!("{} of {}", b.done, b.total)));
                     }
+                    if let Some(stop) = &b.stop {
+                        ui.add_space(10.0);
+                        if stop.load(Ordering::Relaxed) {
+                            ui.label(RichText::new("Stopping…").color(p.muted));
+                        } else if widgets::ghost_button(ui, "Stop").clicked() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
                 });
             });
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
 
+/// The message that carries the result of background work to the window.
+fn answer<R: Send + 'static>(work: std::panic::AssertUnwindSafe<impl FnOnce() -> R>, then: impl FnOnce(&mut App, R) + Send + 'static, failed: fn(&mut App)) -> Msg {
+    match std::panic::catch_unwind(work) {
+        Ok(r) => Msg::Call(Box::new(move |app: &mut App| then(app, r))),
+        Err(_) => Msg::Call(Box::new(failed)),
+    }
+}
+
 pub fn same_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return x == y;
+    }
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
@@ -1087,7 +1304,14 @@ impl eframe::App for App {
         self.drain_messages();
         self.handle_screenshot(ctx);
         self.poll_handoff();
+        self.commit_hidden_fields();
         self.handle_keys(ctx);
+        self.show_waiting();
+        if !self.modal_open() {
+            if let Some(path) = self.passwords.pop_front() {
+                self.dialog = Some(Dialog::password(path));
+            }
+        }
         if let Some(view) = self.pending_view.clone() {
             if self.opening == 0 {
                 self.pending_view = None;
@@ -1096,11 +1320,23 @@ impl eframe::App for App {
         }
 
         // Closing the window with unsaved changes asks first.
+        if self.busy.is_none() {
+            self.close_asked = false;
+        }
         if ctx.input(|i| i.viewport().close_requested()) && !self.demo && self.shot.is_none() {
-            if self.docs.iter().any(|d| d.sum.dirty) && !self.quitting {
+            self.commit_all_fields();
+            if self.busy.is_some() && !self.close_asked {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.quitting = true;
-                self.continue_quit();
+                self.close_asked = true;
+                self.toast("Still working. Close the window again to stop anyway.", true);
+            } else if self.busy.is_none() && self.docs.iter().any(|d| d.sum.dirty) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                // Already quitting without a question on screen: a file is
+                // being saved right now, and the window closes after that.
+                if !self.quitting {
+                    self.quitting = true;
+                    self.continue_quit();
+                }
             } else {
                 self.remember_open_pages();
                 let _ = self.settings.save(&settings::app_dir());
@@ -1148,5 +1384,36 @@ impl eframe::App for App {
             raw_input.hovered_files.clear();
             raw_input.dropped_files.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crash in background work used to leave the window waiting forever.
+    #[test]
+    fn a_crash_still_gives_an_answer() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let r2 = ran.clone();
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let m = answer(std::panic::AssertUnwindSafe(|| -> i32 { panic!("damaged file") }), move |_: &mut App, _| r2.store(true, Ordering::Relaxed), App::task_failed);
+        std::panic::set_hook(hook);
+        assert!(matches!(m, Msg::Call(_)));
+        assert!(!ran.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_same_file_is_recognised() {
+        let dir = std::env::temp_dir().join(format!("pkf-same-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let f = dir.join("Report.pdf");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(same_path(&f, &dir.join("REPORT.PDF")));
+        assert!(same_path(&f, &dir.join("sub").join("..").join("Report.pdf")));
+        assert!(!same_path(&f, &dir.join("Other.pdf")));
+        assert!(same_path(Path::new("Z:\\gone\\a.pdf"), Path::new("z:\\gone\\A.pdf")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

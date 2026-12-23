@@ -4,7 +4,7 @@ use crate::pdf::{self, compress, organize};
 use crate::pdfium::{self, Document};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "PDFKitForge 1.0.0 - a PDF viewer and toolkit for Windows
+pub const USAGE: &str = concat!("PDFKitForge ", env!("CARGO_PKG_VERSION"), " - a PDF viewer and toolkit for Windows
 
 Usage:
   PDFKitForge [file.pdf ...]          Open PDFs (pictures become a new PDF)
@@ -25,7 +25,7 @@ Other:
   --selftest                          Check the program on generated files
   --help                              This text
 
-Exit code 0 means success, 1 an error, 2 wrong arguments.";
+Exit code 0 means success, 1 an error, 2 wrong arguments.");
 
 /// Runs a window-less task if the arguments ask for one.
 pub fn run(args: &[String]) -> Option<i32> {

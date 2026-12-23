@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.1.0 (2026-12-23)
+
+### Added
+
+- **Forms stay fillable** after merging, extracting pages and splitting. Before, the fields looked right but could no longer be filled in. Fields with the same name in different files stay separate.
+- A **Stop** button for long tasks: text recognition, saving pictures, batch, printing and Office conversion.
+- **Earlier digital signatures stay valid** when you comment on, fill in or sign a signed file again: changes are added at the end instead of rewriting the file. Tools that must rewrite it (compress, redact, properties and so on) now say that the signatures are no longer valid.
+
+### Fixed: lost or overwritten work
+
+- Text being typed into a form field was lost when you saved, printed, closed, switched tabs or clicked the next field quickly.
+- Closing the window right after a change could close without asking to save. After cancelling the "Save changes?" question, or when saving failed, the next try to close could also throw changes away.
+- Saving pages as pictures and splitting replaced files of the same name in the chosen folder. They now get a free name.
+- Saving over a file that is open in another tab is refused; that tab could later write its old content back.
+- Areas marked for redaction kept their page number when pages were moved, deleted or undone, so the wrong content could be removed. The marks are now cleared, with a message. Saving with marks that are not applied yet warns you, and the marks stay if a redaction fails.
+- A page range with spaces, such as "1 - 3", meant every page. It now means 1 to 3.
+- "Remove hidden information" removed the names of form fields, which broke the form. It also missed JavaScript stored as a separate object and files attached to a spot on a page.
+- A damaged settings file is kept as `settings.json.damaged` instead of being silently replaced (saved signatures are in it).
+- Opening a file from Explorer while a dialog was open made the dialog work on the new document.
+- Converting PowerPoint files could close a PowerPoint that was already open.
+
+### Fixed: other
+
+- Enter now works in the password and "Mark text" dialogs.
+- Opening several protected files at once asks for each password.
+- Files reopen at the page you left; this never worked.
+- Duplicating pages works in password-protected files.
+- Changing the text of a comment box also changes what is drawn on the page.
+- Splitting by file size is much faster for long files.
+- Tools that drop the password from a protected file now say so.
+- Undo works across setting or removing a password.
+- A crash inside a background task no longer leaves the window waiting forever.
+- LibreOffice conversion stops after two minutes if it hangs.
+- Pictures with a mirrored orientation are turned the right way.
+- Starting PDFKitForge again brings the open window to the front, and files given with a relative path open correctly.
+- The two libraries that shape and draw added text are no longer maintained; they are replaced by their maintained successors (harfrust, skrifa). The drawn text is the same.
+
 ## 1.0.2 (2026-12-19)
 
 ### Security

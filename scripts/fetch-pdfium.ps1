@@ -19,7 +19,8 @@ try {
     Invoke-WebRequest -Uri $url -OutFile $tgz -UseBasicParsing
     $got = (Get-FileHash -Algorithm SHA256 $tgz).Hash.ToLowerInvariant()
     if ($got -ne $sha256) { throw "PDFium download has SHA-256 ${got}, expected ${sha256}: refusing it" }
-    tar -xzf $tgz -C $tmp
+    # Windows' own tar: the one of Git for Windows, often first on the PATH, takes "C:" for a host name.
+    & (Join-Path $env:SystemRoot "System32\tar.exe") -xzf $tgz -C $tmp
     if ($LASTEXITCODE -ne 0) { throw "tar failed" }
     New-Item -ItemType Directory -Force $dest | Out-Null
     Copy-Item (Join-Path $tmp "bin\pdfium.dll") $dest -Force

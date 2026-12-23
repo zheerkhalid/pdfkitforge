@@ -102,10 +102,17 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let file = dir.join("settings.json");
+        let Ok(bytes) = std::fs::read(&file) else { return Settings::default() };
+        match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                // Saved signatures live in here: keep the file for repair
+                // instead of writing over it.
+                let _ = std::fs::copy(&file, dir.join("settings.json.damaged"));
+                Settings::default()
+            }
+        }
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
@@ -114,6 +121,18 @@ impl Settings {
         let tmp = dir.join("settings.json.tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, dir.join("settings.json")).map_err(|e| e.to_string())
+    }
+
+    /// Puts a file at the top of the recent list, keeping the page it was
+    /// left at.
+    pub fn opened(&mut self, path: &Path, pages: usize) {
+        let page = self.page_of(path).unwrap_or(0);
+        self.touch_recent(path, page, pages);
+    }
+
+    fn page_of(&self, path: &Path) -> Option<usize> {
+        let key = path.to_string_lossy().to_lowercase();
+        self.recent.iter().find(|r| r.path.to_string_lossy().to_lowercase() == key).map(|r| r.page)
     }
 
     /// Puts a file at the top of the recent list.
@@ -128,8 +147,7 @@ impl Settings {
         if !self.remember_page {
             return None;
         }
-        let key = path.to_string_lossy().to_lowercase();
-        self.recent.iter().find(|r| r.path.to_string_lossy().to_lowercase() == key).map(|r| r.page)
+        self.page_of(path)
     }
 }
 
@@ -159,6 +177,9 @@ mod tests {
         assert_eq!(s.recent.len(), MAX_RECENT);
         assert_eq!(s.recent[0].page, 3);
         assert_eq!(s.recent_page(Path::new("d:\\docs\\5.pdf")), Some(3));
+        // Opening it again must not forget the page.
+        s.opened(Path::new("D:\\docs\\5.pdf"), 10);
+        assert_eq!(s.recent_page(Path::new("D:\\docs\\5.pdf")), Some(3));
         s.signatures.push(SavedSignature { name: "Mine".into(), strokes: vec![vec![(0.1, 0.2), (0.5, 0.6)]], aspect: 3.0, ..Default::default() });
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
@@ -166,6 +187,12 @@ mod tests {
         let partial = Settings::load(&dir);
         assert!(partial.night);
         assert!(partial.continuous);
+        assert!(!dir.join("settings.json.damaged").exists());
+        // A damaged file is kept, not silently lost with the next save.
+        std::fs::write(dir.join("settings.json"), "{\"signatures\":[{\"name\":\"Mi").unwrap();
+        assert_eq!(Settings::load(&dir), Settings::default());
+        Settings::default().save(&dir).unwrap();
+        assert!(std::fs::read_to_string(dir.join("settings.json.damaged")).unwrap().contains("signatures"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

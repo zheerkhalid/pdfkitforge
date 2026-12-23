@@ -6,7 +6,7 @@ PDFKitForge.exe contains third-party software. Their licences follow.
 Rust libraries (compiled into the program)
 ------------------------------------------
 eframe / egui (MIT or Apache-2.0), lopdf (MIT), image (MIT or Apache-2.0),
-rustybuzz (MIT), ttf-parser (MIT or Apache-2.0), unicode-bidi (MIT or
+harfrust (MIT), skrifa (MIT or Apache-2.0), unicode-bidi (MIT or
 Apache-2.0), unicode-normalization (MIT or Apache-2.0), similar (Apache-2.0),
 serde / serde_json (MIT or Apache-2.0), rfd (MIT), winreg (MIT), flate2 (MIT or
 Apache-2.0), sha2 / aes (MIT or Apache-2.0), windows-rs (MIT or Apache-2.0),

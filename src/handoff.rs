@@ -16,6 +16,8 @@ const STALE: Duration = Duration::from_secs(120);
 pub enum Intent {
     Open,
     Merge,
+    /// Only bring the window up (PDFKitForge was started again without files).
+    Show,
 }
 
 pub fn inbox_dir(app_dir: &Path) -> PathBuf {
@@ -34,6 +36,7 @@ pub fn send(app_dir: &Path, intent: Intent, paths: &[PathBuf]) -> Result<(), Str
     let mut body = match intent {
         Intent::Open => "open".to_string(),
         Intent::Merge => "merge".to_string(),
+        Intent::Show => "show".to_string(),
     };
     for p in paths {
         body.push('\n');
@@ -70,6 +73,10 @@ pub fn drain(app_dir: &Path) -> Vec<(Intent, PathBuf)> {
                 let mut lines = text.lines();
                 let intent = match lines.next() {
                     Some("merge") => Intent::Merge,
+                    Some("show") => {
+                        out.push((Intent::Show, PathBuf::new()));
+                        Intent::Show
+                    }
                     _ => Intent::Open,
                 };
                 out.extend(
@@ -105,6 +112,8 @@ mod tests {
         assert_eq!(got[0], (Intent::Merge, PathBuf::from("C:\\a\\ڕاپۆرت.pdf")));
         assert_eq!(got[2], (Intent::Open, PathBuf::from("C:\\c.pdf")));
         assert!(drain(&dir).is_empty());
+        send(&dir, Intent::Show, &[]).unwrap();
+        assert_eq!(drain(&dir), vec![(Intent::Show, PathBuf::new())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

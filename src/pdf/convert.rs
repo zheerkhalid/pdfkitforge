@@ -3,6 +3,7 @@
 
 use crate::pdfium::{Document, RenderOpts, RenderRequest};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ImageFormat {
@@ -32,25 +33,29 @@ pub fn to_images(
     quality: u8,
     dir: &Path,
     base: &str,
-    mut progress: impl FnMut(usize, usize),
+    mut progress: impl FnMut(usize, usize) -> bool,
 ) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
     let digits = (doc.page_count().max(1) as f32).log10().floor() as usize + 1;
     let mut out = Vec::new();
     for (i, &p) in pages.iter().enumerate() {
-        progress(i, pages.len());
+        if !progress(i, pages.len()) {
+            return Err(format!("Stopped after {i} of {} pictures.", pages.len()));
+        }
         let img = render_page(doc, p, dpi)?;
         let ext = if format == ImageFormat::Png { "png" } else { "jpg" };
-        let path = dir.join(format!("{base}-{:0digits$}.{ext}", p + 1, digits = digits));
+        // Never over a picture that is there already: it may be the scan the
+        // PDF was made from.
+        let path = crate::sys::free_name(dir, &format!("{base}-{:0digits$}", p + 1), "", ext);
+        let mut bytes = std::io::Cursor::new(Vec::new());
         match format {
-            ImageFormat::Png => img.save_with_format(&path, image::ImageFormat::Png),
+            ImageFormat::Png => img.write_to(&mut bytes, image::ImageFormat::Png),
             ImageFormat::Jpeg => {
-                let f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-                let mut w = std::io::BufWriter::new(f);
-                image::DynamicImage::ImageRgb8(img)
-                    .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality.clamp(30, 100)))
+                image::DynamicImage::ImageRgb8(img).write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality.clamp(30, 100)))
             }
         }
+        .map_err(|e| e.to_string())
+        .and_then(|_| crate::sys::write_atomic(&path, bytes.get_ref()).map_err(|e| e.to_string()))
         .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
         out.push(path);
     }
@@ -123,7 +128,7 @@ fn hidden(cmd: &mut std::process::Command) -> &mut std::process::Command {
 
 /// Converts an Office document to `out` (PDF). Runs the converter hidden and
 /// waits up to two minutes.
-pub fn office_to_pdf(conv: &OfficeConverter, input: &Path, out: &Path) -> Result<(), String> {
+pub fn office_to_pdf(conv: &OfficeConverter, input: &Path, out: &Path, stop: &AtomicBool) -> Result<(), String> {
     let ext = input
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -136,7 +141,7 @@ pub fn office_to_pdf(conv: &OfficeConverter, input: &Path, out: &Path) -> Result
         OfficeConverter::LibreOffice(exe) => {
             let tmp = std::env::temp_dir().join(format!("pkf-office-{}", std::process::id()));
             std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-            let status = hidden(
+            let mut child = hidden(
                 std::process::Command::new(exe)
                     .arg("--headless")
                     .arg("--norestore")
@@ -146,16 +151,18 @@ pub fn office_to_pdf(conv: &OfficeConverter, input: &Path, out: &Path) -> Result
                     .arg(&tmp)
                     .arg(input),
             )
-            .status()
+            .spawn()
             .map_err(|e| format!("LibreOffice could not be started: {e}"))?;
+            let ended = wait_for(&mut child, "LibreOffice", stop);
             let made = tmp.join(input.with_extension("pdf").file_name().unwrap_or_default());
-            if !status.success() || !made.is_file() {
-                let _ = std::fs::remove_dir_all(&tmp);
-                return Err("LibreOffice could not convert the file.".into());
-            }
-            std::fs::copy(&made, out).map_err(|e| e.to_string())?;
+            let r = ended.and_then(|ok| {
+                if !ok || !made.is_file() {
+                    return Err("LibreOffice could not convert the file.".into());
+                }
+                std::fs::copy(&made, out).map(|_| ()).map_err(|e| e.to_string())
+            });
             let _ = std::fs::remove_dir_all(&tmp);
-            Ok(())
+            r
         }
         OfficeConverter::MsOffice => {
             // Paths go in through the environment, never into the script text.
@@ -164,7 +171,9 @@ pub fn office_to_pdf(conv: &OfficeConverter, input: &Path, out: &Path) -> Result
                     "$ErrorActionPreference='Stop'; $a = New-Object -ComObject Excel.Application; $a.DisplayAlerts = $false; try { $d = $a.Workbooks.Open($env:PKF_IN, 0, $true); $d.ExportAsFixedFormat(0, $env:PKF_OUT); $d.Close($false) } finally { $a.Quit() }"
                 }
                 "ppt" | "pptx" | "odp" => {
-                    "$ErrorActionPreference='Stop'; $a = New-Object -ComObject PowerPoint.Application; try { $d = $a.Presentations.Open($env:PKF_IN, $true, $false, $false); $d.SaveAs($env:PKF_OUT, 32); $d.Close() } finally { $a.Quit() }"
+                    // PowerPoint runs only once: this may be the user's own,
+                    // which must stay open.
+                    "$ErrorActionPreference='Stop'; $a = New-Object -ComObject PowerPoint.Application; try { $d = $a.Presentations.Open($env:PKF_IN, $true, $false, $false); $d.SaveAs($env:PKF_OUT, 32); $d.Close() } finally { if ($a.Presentations.Count -eq 0) { $a.Quit() } }"
                 }
                 _ => {
                     "$ErrorActionPreference='Stop'; $a = New-Object -ComObject Word.Application; $a.Visible = $false; $a.DisplayAlerts = 0; try { $d = $a.Documents.Open($env:PKF_IN, $false, $true, $false); $d.ExportAsFixedFormat($env:PKF_OUT, 17); $d.Close(0) } finally { $a.Quit() }"
@@ -180,18 +189,7 @@ pub fn office_to_pdf(conv: &OfficeConverter, input: &Path, out: &Path) -> Result
             )
             .spawn()
             .map_err(|e| format!("Microsoft Office could not be started: {e}"))?;
-            let start = std::time::Instant::now();
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if start.elapsed().as_secs() > 120 => {
-                        let _ = child.kill();
-                        return Err("Microsoft Office did not finish within two minutes.".into());
-                    }
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
-                    Err(e) => return Err(e.to_string()),
-                }
-            }
+            wait_for(&mut child, "Microsoft Office", stop)?;
             if out.is_file() {
                 Ok(())
             } else {
@@ -201,9 +199,36 @@ pub fn office_to_pdf(conv: &OfficeConverter, input: &Path, out: &Path) -> Result
     }
 }
 
+/// Waits for a converter, at most two minutes; whether it ended well.
+fn wait_for(child: &mut std::process::Child, name: &str, stop: &AtomicBool) -> Result<bool, String> {
+    let start = std::time::Instant::now();
+    let why = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) if stop.load(Ordering::Relaxed) => break "Stopped.".to_string(),
+            Ok(None) if start.elapsed().as_secs() > 120 => break format!("{name} did not finish within two minutes."),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(why)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_converter_that_hangs_can_be_stopped() {
+        let mut child = hidden(std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null())).spawn().unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(wait_for(&mut child, "Test", &AtomicBool::new(true)), Err("Stopped.".into()));
+        assert!(t.elapsed().as_secs() < 10);
+        let mut child = hidden(std::process::Command::new("cmd").args(["/c", "exit 3"])).spawn().unwrap();
+        assert_eq!(wait_for(&mut child, "Test", &AtomicBool::new(false)), Ok(false));
+    }
     use crate::pdf::testutil::text_pdf;
     use crate::pdfium::lock;
 
@@ -212,11 +237,18 @@ mod tests {
         let _g = lock();
         let doc = Document::open(text_pdf(&[&["First page"], &["Second page"]]), "").unwrap();
         let dir = std::env::temp_dir().join(format!("pkf-conv-{}", std::process::id()));
-        let files = to_images(&doc, &[0, 1], 72.0, ImageFormat::Png, 90, &dir, "doc", |_, _| {}).unwrap();
+        let files = to_images(&doc, &[0, 1], 72.0, ImageFormat::Png, 90, &dir, "doc", |_, _| true).unwrap();
         assert_eq!(files.len(), 2);
         let img = image::open(&files[0]).unwrap();
         assert_eq!((img.width(), img.height()), (612, 792));
-        let j = to_images(&doc, &[1], 150.0, ImageFormat::Jpeg, 80, &dir, "doc", |_, _| {}).unwrap();
+        // The same again keeps the first pictures; stopping ends early.
+        std::fs::write(&files[0], b"my scan").unwrap();
+        let again = to_images(&doc, &[0], 72.0, ImageFormat::Png, 90, &dir, "doc", |_, _| true).unwrap();
+        assert_ne!(again[0], files[0]);
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"my scan");
+        let e = to_images(&doc, &[0, 1], 72.0, ImageFormat::Png, 90, &dir, "stop", |i, _| i < 1).unwrap_err();
+        assert!(e.contains("1 of 2") && !dir.join("stop-2.png").exists(), "{e}");
+        let j = to_images(&doc, &[1], 150.0, ImageFormat::Jpeg, 80, &dir, "doc", |_, _| true).unwrap();
         assert!(j[0].to_string_lossy().ends_with("doc-2.jpg"));
         let t = to_text(&doc, &[0, 1]).unwrap();
         assert!(t.contains("First page") && t.contains('\u{000C}') && t.contains("Second page"));

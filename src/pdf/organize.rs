@@ -43,18 +43,34 @@ pub fn merge(sources: Vec<Source>, bookmarks: bool) -> Result<Vec<u8>, String> {
     }
     let bytes = out.save(false)?;
     let parts: Vec<(&Document, &[usize], &str)> = used.iter().map(|(d, p, l)| (d, p.as_slice(), l.as_str())).collect();
-    carry_structure(bytes, &parts, bookmarks && parts.len() > 1)
+    let bytes = carry_structure(bytes, &parts, bookmarks && parts.len() > 1)?;
+    let forms: Vec<Option<lowlevel::FormBasics>> = used.iter().map(|(d, _, _)| form_basics(d)).collect();
+    let forms: Vec<(Option<&lowlevel::FormBasics>, &[usize])> = forms.iter().zip(&used).map(|(f, u)| (f.as_ref(), u.1.as_slice())).collect();
+    lowlevel::restore_forms(bytes, &forms)
+}
+
+/// What the pages of a fillable form need to stay fillable when copied.
+fn form_basics(doc: &Document) -> Option<lowlevel::FormBasics> {
+    if doc.form_type() == 0 {
+        return None;
+    }
+    doc.save(true).ok().and_then(|b| lowlevel::form_basics(&b).ok().flatten())
 }
 
 /// A copy of some pages as a new document.
 pub fn extract(doc: &Document, pages: &[usize]) -> Result<Vec<u8>, String> {
+    extract_with(doc, pages, form_basics(doc).as_ref())
+}
+
+fn extract_with(doc: &Document, pages: &[usize], form: Option<&lowlevel::FormBasics>) -> Result<Vec<u8>, String> {
     if pages.is_empty() {
         return Err("Choose at least one page.".into());
     }
     let mut out = Document::new()?;
     out.import_pages(doc, pages, 0)?;
     let bytes = out.save(false)?;
-    carry_structure(bytes, &[(doc, pages, "")], false)
+    let bytes = carry_structure(bytes, &[(doc, pages, "")], false)?;
+    lowlevel::restore_forms(bytes, &[(form, pages)])
 }
 
 /// Bookmarks of a source mapped to output pages. An entry whose page was not
@@ -156,6 +172,7 @@ pub fn split(doc: &Document, mode: &SplitMode) -> Result<Vec<Part>, String> {
     if n == 0 {
         return Err("The document has no pages.".into());
     }
+    let form = form_basics(doc);
     let groups: Vec<Vec<usize>> = match mode {
         SplitMode::Single => (0..n).map(|p| vec![p]).collect(),
         SplitMode::EveryN(k) => {
@@ -181,22 +198,38 @@ pub fn split(doc: &Document, mode: &SplitMode) -> Result<Vec<Part>, String> {
             groups
         }
         SplitMode::MaxSize(limit) => {
-            // Greedy: grow the current part until it would pass the limit.
+            // Greedy: as many pages as fit. Every size that is tried costs a
+            // copy, so the length is searched for in steps that double and
+            // then halve, starting from what fitted last time.
             let mut groups: Vec<Vec<usize>> = Vec::new();
-            let mut cur: Vec<usize> = Vec::new();
-            for p in 0..n {
-                cur.push(p);
-                if cur.len() > 1 {
-                    let size = extract(doc, &cur)?.len() as u64;
-                    if size > *limit {
-                        cur.pop();
-                        groups.push(std::mem::take(&mut cur));
-                        cur.push(p);
+            let mut start = 0;
+            let mut guess = 1;
+            while start < n {
+                let left = n - start;
+                let fits = |len: usize| -> Result<bool, String> {
+                    let pages: Vec<usize> = (start..start + len).collect();
+                    Ok(extract_with(doc, &pages, form.as_ref())?.len() as u64 <= *limit)
+                };
+                // `good` pages fit (one page always stands), `bad` do not.
+                let (mut good, mut bad) = (1, left + 1);
+                let mut len = guess.clamp(1, left);
+                while bad - good > 1 {
+                    if len <= good {
+                        len = good + 1;
+                    } else if len >= bad {
+                        len = good + (bad - good) / 2;
+                    }
+                    if fits(len)? {
+                        good = len;
+                        len = if bad > left { len.saturating_mul(2).min(left) } else { good + (bad - good) / 2 };
+                    } else {
+                        bad = len;
+                        len = good + (bad - good) / 2;
                     }
                 }
-            }
-            if !cur.is_empty() {
-                groups.push(cur);
+                groups.push((start..start + good).collect());
+                start += good;
+                guess = good;
             }
             groups
         }
@@ -209,7 +242,7 @@ pub fn split(doc: &Document, mode: &SplitMode) -> Result<Vec<Part>, String> {
         .map(|g| {
             Ok(Part {
                 suffix: suffix(&g),
-                bytes: extract(doc, &g)?,
+                bytes: extract_with(doc, &g, form.as_ref())?,
                 pages: g,
             })
         })
@@ -256,7 +289,8 @@ pub fn reorder(doc: &mut Document, order: &[usize]) -> Result<(), String> {
 
 /// Copies pages within the document, inserting the copies after the last one.
 pub fn duplicate(doc: &mut Document, pages: &[usize]) -> Result<(), String> {
-    let bytes = doc.save(false)?;
+    // Without the password: a protected copy could not be opened here.
+    let bytes = doc.save(true)?;
     let copy = Document::open(bytes, "").map_err(|e| e.to_string())?;
     let at = pages.iter().max().map(|m| m + 1).unwrap_or(0);
     doc.import_pages(&copy, pages, at)
@@ -286,7 +320,7 @@ pub fn insert_from(doc: &mut Document, other: &Document, pages: &[usize], at: us
 /// Pages for images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ImagePage {
-    /// The page takes the size of each image (at 96 dpi when the image has no DPI).
+    /// The page takes the size of each image (at 96 dpi).
     FitImage,
     A4,
     Letter,
@@ -320,8 +354,12 @@ pub fn load_image(path: &Path) -> Result<(Vec<u8>, Option<Rgba>, u32, u32), Stri
     }
     let mut img = img;
     match jpeg_orientation(&bytes) {
+        2 => img = img.fliph(),
         3 => img = img.rotate180(),
+        4 => img = img.flipv(),
+        5 => img = img.rotate90().fliph(),
         6 => img = img.rotate90(),
+        7 => img = img.rotate270().fliph(),
         8 => img = img.rotate270(),
         _ => {}
     }
@@ -480,6 +518,112 @@ mod tests {
         let ex = extract(&doc, &[2, 0]).unwrap();
         let t = all_text(&ex);
         assert!(t.find("Page three").unwrap() < t.find("Page one").unwrap());
+    }
+
+    /// Fields as "name=value" with their page.
+    fn fields_of(bytes: &[u8]) -> Vec<(usize, String)> {
+        let mut d = Document::open(bytes.to_vec(), "").unwrap();
+        crate::pdf::forms::fields(&mut d).iter().map(|f| (f.page, format!("{}={}", f.name, f.value))).collect()
+    }
+
+    /// Two pages; a text field shown on both (one field, two boxes), a group
+    /// of radio buttons on page 2, and a field only on page 1.
+    fn shared_fields_pdf() -> Vec<u8> {
+        let mut l = lowlevel::load(&text_pdf(&[&["Form page one"], &["Form page two"]])).unwrap();
+        use lopdf::{dictionary, Object, StringFormat};
+        let pages: Vec<_> = l.get_pages().values().copied().collect();
+        let s = |t: &str| Object::String(t.as_bytes().to_vec(), StringFormat::Literal);
+        let rect = |y: i64| Object::Array(vec![72.into(), y.into(), 272.into(), (y + 20).into()]);
+        let both = l.new_object_id();
+        let w: Vec<Object> = pages
+            .iter()
+            .map(|p| l.add_object(dictionary! {"Type" => "Annot", "Subtype" => "Widget", "Parent" => both, "Rect" => rect(600), "P" => *p, "F" => 4}).into())
+            .collect();
+        l.objects.insert(both, dictionary! {"FT" => "Tx", "T" => s("customer"), "V" => s("Blue Harbour"), "DA" => s("/Helv 12 Tf 0 g"), "Kids" => w.clone()}.into());
+        let only = l.add_object(dictionary! {"Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx", "T" => s("secret"), "V" => s("PIN 4711"), "DA" => s("/Helv 12 Tf 0 g"), "Rect" => rect(500), "P" => pages[0], "F" => 4});
+        let font = l.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+        l.get_dictionary_mut(pages[0]).unwrap().set("Annots", Object::Array(vec![w[0].clone(), only.into()]));
+        l.get_dictionary_mut(pages[1]).unwrap().set("Annots", Object::Array(vec![w[1].clone()]));
+        l.catalog_mut().unwrap().set(
+            "AcroForm",
+            dictionary! {"Fields" => vec![both.into(), only.into()], "DA" => s("/Helv 0 Tf 0 g"), "DR" => dictionary! {"Font" => dictionary! {"Helv" => font}}},
+        );
+        lowlevel::save(&mut l).unwrap()
+    }
+
+    /// Merged and extracted forms used to lose their fields: they still
+    /// looked right but could no longer be filled in.
+    #[test]
+    fn forms_stay_fillable_after_merge_extract_and_split() {
+        let _g = lock();
+        let form = crate::demo::form_pdf_bytes("Application form", &["Full name", "Notes"]);
+        let mut d = Document::open(form, "").unwrap();
+        let name = crate::pdf::forms::fields(&mut d).into_iter().find(|f| f.name == "full_name").unwrap();
+        crate::pdf::forms::set_text(&mut d, 0, name.annot, "Sara Ahmed").unwrap();
+        let form = d.save(false).unwrap();
+        let src = |b: &[u8], l: &str| Source { bytes: b.to_vec(), password: String::new(), label: l.into(), pages: vec![] };
+        let m = merge(vec![src(&three(), "Cover"), src(&form, "A"), src(&form, "B")], true).unwrap();
+        let f = fields_of(&m);
+        assert_eq!(f.len(), 8, "{f:?}");
+        assert!(f.contains(&(3, "full_name=Sara Ahmed".into())), "{f:?}");
+        // The same name in another file is another field, not the same one twice.
+        assert!(f.contains(&(4, "full_name_2=Sara Ahmed".into())), "{f:?}");
+        let mut d = Document::open(m, "").unwrap();
+        let first = crate::pdf::forms::fields(&mut d).into_iter().find(|f| f.name == "full_name").unwrap();
+        crate::pdf::forms::set_text(&mut d, 3, first.annot, "Dara Omar").unwrap();
+        let out = d.save(false).unwrap();
+        let f = fields_of(&out);
+        assert!(f.contains(&(3, "full_name=Dara Omar".into())) && f.contains(&(4, "full_name_2=Sara Ahmed".into())), "{f:?}");
+        assert_eq!(outline_of(&out).len(), 3);
+
+        let two = shared_fields_pdf();
+        assert_eq!(fields_of(&two).len(), 3);
+        let d = Document::open(two.clone(), "").unwrap();
+        assert_eq!(fields_of(&extract(&d, &[1, 0]).unwrap()), vec![(0, "customer=Blue Harbour".into()), (1, "customer=Blue Harbour".into()), (1, "secret=PIN 4711".into())]);
+        // A page left out takes its fields with it.
+        let parts = split(&d, &SplitMode::Single).unwrap();
+        assert_eq!(fields_of(&parts[1].bytes), vec![(0, "customer=Blue Harbour".into())]);
+        assert!(!String::from_utf8_lossy(&lowlevel::raw_dump(&parts[1].bytes)).contains("4711"));
+        assert_eq!(page_objects(&parts[1].bytes), 1);
+        // Files without a form get none.
+        let plain = extract(&Document::open(three(), "").unwrap(), &[0]).unwrap();
+        assert_eq!(Document::open(plain, "").unwrap().form_type(), 0);
+    }
+
+    #[test]
+    fn splitting_by_size_fills_the_parts_and_stays_quick() {
+        let _g = lock();
+        let lines: Vec<String> = (0..40).map(|i| format!("Row {i} of the price list, item {}", i * 7919)).collect();
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let pages: Vec<&[&str]> = (0..400).map(|_| refs.as_slice()).collect();
+        let doc = Document::open(text_pdf(&pages), "").unwrap();
+        let limit = 150_000;
+        let t = std::time::Instant::now();
+        let parts = split(&doc, &SplitMode::MaxSize(limit)).unwrap();
+        let took = t.elapsed();
+        assert_eq!(parts.iter().flat_map(|p| p.pages.clone()).collect::<Vec<_>>(), (0..400).collect::<Vec<_>>());
+        for (i, p) in parts.iter().enumerate() {
+            assert!(p.bytes.len() as u64 <= limit, "part {i}: {}", p.bytes.len());
+            if i + 1 < parts.len() {
+                let mut more = p.pages.clone();
+                more.push(more.last().unwrap() + 1);
+                assert!(extract(&doc, &more).unwrap().len() as u64 > limit, "part {i} has room for another page");
+            }
+        }
+        eprintln!("{} parts in {took:?}", parts.len());
+        assert!(took.as_secs() < 60, "{took:?}");
+    }
+
+    #[test]
+    fn duplicating_pages_of_a_protected_document() {
+        let _g = lock();
+        let p = crate::pdf::security::protect(&three(), "pw", "", Default::default()).unwrap();
+        let mut d = Document::open(p, "pw").unwrap();
+        duplicate(&mut d, &[1]).unwrap();
+        assert!(page_text(&d, 2).contains("two"));
+        let d = Document::open(d.save(false).unwrap(), "pw").unwrap();
+        assert_eq!(d.page_count(), 4);
+        assert!(page_text(&d, 2).contains("two") && page_text(&d, 3).contains("three"));
     }
 
     #[test]

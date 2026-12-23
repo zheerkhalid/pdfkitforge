@@ -273,23 +273,12 @@ pub fn add_text_box(
     if text.trim().is_empty() {
         return Err("Type some text first.".into());
     }
-    let o = textdraw::layout(text, size, Style::Regular, Align::Auto);
-    let pad = (size * 0.3).max(2.0);
-    let r = PdfRect::new(x, top - o.height - 2.0 * pad, x + o.width + 2.0 * pad, top);
     let mut a = page.create_annot(ffi::ANNOT_FREETEXT)?;
-    a.set_rect(r);
     a.set_color(color);
     a.set_string("DA", &format!("{} rg /Helv {size:.1} Tf", rgb(color)));
     a.set_border(0.0);
     stamp_common(&mut a, author, text);
-    let mut ap = String::new();
-    if let Some(bg) = background {
-        ap.push_str(&format!("{} rg {:.2} {:.2} {:.2} {:.2} re f\n", rgb(bg), r.left, r.bottom, r.width(), r.height()));
-    }
-    ap.push_str(&format!("{} rg\n", rgb(color)));
-    ap.push_str(&textdraw::to_content(&o.segs, [1.0, 0.0, 0.0, 1.0, x + pad, top - pad]));
-    a.set_appearance(&ap);
-    Ok(r)
+    draw_text_box(&mut a, x, top, text, size, color, background)
 }
 
 /// Ready-made stamps.
@@ -417,9 +406,56 @@ pub fn move_by(page: &mut Page<'_>, index: usize, dx: f32, dy: f32) -> Result<()
 /// Changes the comment text of an annotation.
 pub fn set_contents(page: &mut Page<'_>, index: usize, text: &str) -> Result<(), String> {
     let mut a = page.annot(index).ok_or("The annotation is gone.")?;
+    if a.subtype() == ffi::ANNOT_FREETEXT {
+        // The text of a comment box is drawn on the page: draw the new one.
+        let r = a.rect().ok_or("The annotation has no area.")?;
+        let da = a.string("DA");
+        let (size, color) = parse_da(&da);
+        draw_text_box(&mut a, r.left, r.top, text, size, color, da.contains("rg /Helv ").then_some(BOX_PAPER))?;
+    }
     a.set_string("Contents", text);
     a.set_string("M", &pdf_date_now());
     Ok(())
+}
+
+/// Text size and colour of a default appearance ("0.9 0.2 0.2 rg /Helv 12 Tf").
+fn parse_da(da: &str) -> (f32, Rgba8) {
+    let words: Vec<&str> = da.split_whitespace().collect();
+    let num = |i: usize| words.get(i).and_then(|w| w.parse::<f32>().ok());
+    let mut out = (12.0, [0, 0, 0, 255]);
+    for (i, w) in words.iter().enumerate() {
+        if *w == "Tf" && i >= 1 {
+            out.0 = num(i - 1).filter(|s| *s >= 1.0).unwrap_or(12.0);
+        }
+        if *w == "rg" && i >= 3 {
+            let c = |k: usize| (num(i - k).unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.1 = [c(3), c(2), c(1), 255];
+        }
+    }
+    out
+}
+
+/// The background of comment boxes made here.
+pub const BOX_PAPER: Rgba8 = [255, 255, 230, 255];
+
+/// Sizes a text box to its text and draws it with its top-left corner at
+/// (x, top).
+fn draw_text_box(a: &mut crate::pdfium::Annot, x: f32, top: f32, text: &str, size: f32, color: Rgba8, background: Option<Rgba8>) -> Result<PdfRect, String> {
+    if text.trim().is_empty() {
+        return Err("Type some text first.".into());
+    }
+    let o = textdraw::layout(text, size, Style::Regular, Align::Auto);
+    let pad = (size * 0.3).max(2.0);
+    let r = PdfRect::new(x, top - o.height - 2.0 * pad, x + o.width + 2.0 * pad, top);
+    a.set_rect(r);
+    let mut ap = String::new();
+    if let Some(bg) = background {
+        ap.push_str(&format!("{} rg {:.2} {:.2} {:.2} {:.2} re f\n", rgb(bg), r.left, r.bottom, r.width(), r.height()));
+    }
+    ap.push_str(&format!("{} rg\n", rgb(color)));
+    ap.push_str(&textdraw::to_content(&o.segs, [1.0, 0.0, 0.0, 1.0, x + pad, top - pad]));
+    a.set_appearance(&ap);
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -481,5 +517,18 @@ mod tests {
         assert_eq!(list(&p)[0].contents, "b");
         delete(&mut p, 0).unwrap();
         assert!(list(&p).is_empty());
+        // Changing a comment box changes what is drawn on the page too.
+        add_text_box(&mut p, 100.0, 500.0, "l", 12.0, [255, 0, 0, 255], Some(BOX_PAPER), "").unwrap();
+        let red = |p: &Page<'_>| {
+            let img = p.render(&crate::pdfium::RenderRequest { scale: 1.0, region: None, opts: Default::default() }).unwrap();
+            img.pixels.as_chunks::<4>().0.iter().filter(|c| c[0] > 200 && c[1] < 160).count()
+        };
+        let before = red(&p);
+        let old = list(&p)[0].rect;
+        set_contents(&mut p, 0, "MUCH LONGER TEXT NOW\nand a second line").unwrap();
+        let new = &list(&p)[0];
+        assert!(new.contents.starts_with("MUCH") && new.rect.width() > old.width() * 3.0 && (new.rect.top - old.top).abs() < 0.1);
+        assert!(red(&p) > before + 100, "{before} -> {}", red(&p));
+        assert!(set_contents(&mut p, 0, " ").is_err());
     }
 }

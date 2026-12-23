@@ -170,7 +170,10 @@ pub enum Drag {
 pub struct FieldEdit {
     pub page: usize,
     pub annot: usize,
+    pub name: String,
     pub text: String,
+    /// The value when editing began.
+    pub before: String,
     pub rect: PdfRect,
     pub multiline: bool,
     pub focus: bool,
@@ -221,6 +224,8 @@ pub struct DocView {
     pub org_drag: Option<usize>,
     pub org_size: f32,
     pub field_edit: Option<FieldEdit>,
+    /// Changes on their way through the engine.
+    pub pending: usize,
     pub side: SideTab,
     pub show_side: bool,
     pub focus_search: bool,
@@ -271,6 +276,7 @@ impl DocView {
             org_drag: None,
             org_size: 150.0,
             field_edit: None,
+            pending: 0,
             side: if !sum.outline.is_empty() { SideTab::Outline } else { SideTab::Pages },
             show_side: settings.show_sidebar,
             focus_search: false,
@@ -286,7 +292,8 @@ impl DocView {
         }
     }
 
-    pub fn set_summary(&mut self, sum: Summary) {
+    pub fn set_summary(&mut self, mut sum: Summary) {
+        sum.dirty |= self.pending > 0;
         let n = sum.pages.len();
         self.data.retain(|p, (v, _)| sum.page_versions.get(*p) == Some(v));
         self.data_asked.clear();
@@ -300,7 +307,10 @@ impl DocView {
         }
         self.org_sel.retain(|p| *p < n);
         self.annot_sel = None;
-        self.field_edit = None;
+        // News about an earlier change must not take away what is being typed.
+        if n != self.sum.pages.len() {
+            self.field_edit = None;
+        }
         if sum.page_versions != self.sum.page_versions {
             self.search.hits.clear();
             self.search.searched.clear();
@@ -314,7 +324,6 @@ impl DocView {
     pub fn set_tool(&mut self, t: Tool) {
         self.tool = t;
         self.drag = None;
-        self.field_edit = None;
         if t != Tool::Select {
             self.annot_sel = None;
         }
@@ -1006,4 +1015,28 @@ pub fn canvas(
 
 pub fn outline_key(path: &[usize]) -> String {
     path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_in_a_form_survives_news_about_other_changes() {
+        let g = PageGeom { width: 612.0, height: 792.0, rotation: 0, bbox: PdfRect::new(0.0, 0.0, 612.0, 792.0) };
+        let sum = Summary { id: 1, pages: vec![g; 2], page_versions: vec![1, 1], ..Default::default() };
+        let mut d = DocView::new(sum.clone(), &Settings::default());
+        let fe = || FieldEdit { page: 0, annot: 1, name: "notes".into(), text: "half a sen".into(), before: String::new(), rect: g.bbox, multiline: true, focus: false };
+        d.field_edit = Some(fe());
+        d.pending = 1;
+        d.set_summary(Summary { page_versions: vec![2, 1], ..sum.clone() });
+        assert_eq!(d.field_edit.as_ref().unwrap().text, "half a sen");
+        // A change is still on its way: closing now has to ask.
+        assert!(d.sum.dirty);
+        d.set_tool(Tool::Highlight);
+        assert!(d.field_edit.is_some(), "the window commits it, set_tool must not drop it");
+        d.pending = 0;
+        d.set_summary(Summary { pages: vec![g], page_versions: vec![3], ..sum });
+        assert!(d.field_edit.is_none() && !d.sum.dirty);
+    }
 }

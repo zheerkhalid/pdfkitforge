@@ -53,14 +53,16 @@ fn main() -> eframe::Result<()> {
     // Paths from Explorer ("--menu-open <path>", "--menu-merge <path>") or
     // dropped on the EXE.
     let merge = has("--menu-merge");
-    let files: Vec<PathBuf> = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
+    let files: Vec<PathBuf> = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
 
     // One window: further copies hand their files over and exit.
     let Some(_instance) = sys::single_instance("PDFKitForge.Window") else {
-        if !files.is_empty() {
-            let intent = if merge { Intent::Merge } else { Intent::Open };
-            let _ = handoff::send(&settings::app_dir(), intent, &files);
-        }
+        let intent = match (files.is_empty(), merge) {
+            (true, _) => Intent::Show,
+            (false, true) => Intent::Merge,
+            (false, false) => Intent::Open,
+        };
+        let _ = handoff::send(&settings::app_dir(), intent, &files);
         return Ok(());
     };
     ui::run(Options { files, merge, ..Default::default() }, window_icon())

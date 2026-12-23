@@ -435,6 +435,27 @@ impl Document {
         Ok(w.out)
     }
 
+    /// The bytes the document was opened from (empty for a new document).
+    pub fn source(&self) -> &[u8] {
+        &self._bytes
+    }
+
+    /// The bytes it was opened from, exactly as they were, with the changes
+    /// added at the end. Signatures made before stay valid for what they
+    /// signed; a full rewrite would break them.
+    pub fn save_added(&self) -> Result<Vec<u8>, String> {
+        if self._bytes.is_empty() {
+            return self.save(false);
+        }
+        let mut w = Writer { fw: FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block) }, out: Vec::new() };
+        // SAFETY: as in `save`.
+        let ok = unsafe { (api().FPDF_SaveAsCopy)(self.h, &mut w.fw, FPDF_INCREMENTAL) };
+        if ok == 0 || !w.out.starts_with(&self._bytes) {
+            return Err("The PDF could not be saved.".into());
+        }
+        Ok(w.out)
+    }
+
     /// The permission bits (-1 / all set when there are no restrictions).
     pub fn permissions(&self) -> u32 {
         // SAFETY: valid handle.

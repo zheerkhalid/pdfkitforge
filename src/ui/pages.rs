@@ -1,6 +1,6 @@
 //! Home, Merge, Batch, Compare and Settings.
 
-use super::app::{App, Busy, Tab};
+use super::app::{App, Tab};
 use super::theme::{pal, regular, semibold, Icon};
 use super::{bidi, widgets};
 use crate::context_menu::{self, MenuStatus};
@@ -9,6 +9,7 @@ use crate::pdfium::Document;
 use crate::settings::{ThemeChoice, ZoomMode};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 pub struct MergeItem {
     pub path: PathBuf,
@@ -105,17 +106,6 @@ pub struct CompareState {
 
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
-}
-
-/// `name<suffix>.ext` in `dir`, not overwriting anything.
-pub fn free_name(dir: &Path, stem: &str, suffix: &str, ext: &str) -> PathBuf {
-    let mut p = dir.join(format!("{stem}{suffix}.{ext}"));
-    let mut k = 2;
-    while p.exists() {
-        p = dir.join(format!("{stem}{suffix} ({k}).{ext}"));
-        k += 1;
-    }
-    p
 }
 
 fn tile(ui: &mut Ui, icon: Icon, color: Color32, title: &str, text: &str, w: f32) -> bool {
@@ -386,12 +376,12 @@ impl App {
             };
             items.push((it.path.clone(), pages));
         }
-        let target = if self.demo { None } else { self.ask_save_path("Merged.pdf", "pdf") };
+        let target = if self.demo { None } else { self.ask_save_path("Merged.pdf", "pdf", None) };
         if target.is_none() && !self.demo {
             return;
         }
         let bookmarks = self.merge.bookmarks;
-        self.busy = Some(Busy { title: "Merging…".into(), done: 0, total: 0 });
+        self.start_busy("Merging…", 0, false);
         self.job(
             move |_s| {
                 let mut sources = Vec::new();
@@ -577,7 +567,7 @@ impl App {
         self.batch.running = true;
         self.batch.results.clear();
         let total = self.batch.files.len();
-        self.busy = Some(Busy { title: format!("{}…", self.batch.op.label()), done: 0, total });
+        let stop = self.start_busy(format!("{}…", self.batch.op.label()), total, true);
         for (k, f) in self.batch.files.clone().into_iter().enumerate() {
             let op = self.batch.op;
             let preset = self.batch.preset;
@@ -587,15 +577,18 @@ impl App {
             let dpi = self.batch.dpi;
             let suffix = self.batch.suffix.clone();
             let out_dir = self.batch.out_dir.clone();
-            let title = format!("{}…", op.label());
+            let (stop, stop2) = (stop.clone(), stop.clone());
             self.job(
                 move |_s| {
-                    let r = (|| -> Result<String, String> {
+                    let r = pdf::guarded("Working", || -> Result<String, String> {
+                        if stop.load(Ordering::Relaxed) {
+                            return Err("Not done: stopped.".into());
+                        }
                         let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
                         let dir = out_dir.clone().unwrap_or_else(|| f.parent().map(|d| d.to_path_buf()).unwrap_or_default());
                         let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                         let save = |b: &[u8]| -> Result<String, String> {
-                            let path = free_name(&dir, &stem, &suffix, "pdf");
+                            let path = crate::sys::free_name(&dir, &stem, &suffix, "pdf");
                             App::write_file(&path, b)?;
                             Ok(format!("Saved {}", file_name(&path)))
                         };
@@ -625,14 +618,14 @@ impl App {
                                 let d = Document::open(bytes.clone(), "").map_err(|e| e.to_string())?;
                                 let n = d.page_count();
                                 let sub = dir.join(format!("{stem}{suffix}"));
-                                let files = pdf::convert::to_images(&d, &(0..n).collect::<Vec<_>>(), dpi as f32, pdf::convert::ImageFormat::Png, 90, &sub, &stem, |_, _| {})?;
+                                let files = pdf::convert::to_images(&d, &(0..n).collect::<Vec<_>>(), dpi as f32, pdf::convert::ImageFormat::Png, 90, &sub, &stem, |_, _| !stop.load(Ordering::Relaxed))?;
                                 Ok(format!("{} pictures in {}", files.len(), file_name(&sub)))
                             }
                             BatchOp::Text => {
                                 let d = Document::open(bytes.clone(), "").map_err(|e| e.to_string())?;
                                 let n = d.page_count();
                                 let t = pdf::convert::to_text(&d, &(0..n).collect::<Vec<_>>())?;
-                                let path = free_name(&dir, &stem, &suffix, "txt");
+                                let path = crate::sys::free_name(&dir, &stem, &suffix, "txt");
                                 let mut b = vec![0xEF, 0xBB, 0xBF];
                                 b.extend_from_slice(t.as_bytes());
                                 crate::sys::write_atomic(&path, &b).map_err(|e| e.to_string())?;
@@ -647,17 +640,19 @@ impl App {
                                 save(&d.save(false)?)
                             }
                         }
-                    })();
+                    });
                     (f, r)
                 },
                 move |app, (f, r)| {
                     app.batch.results.push((f, r));
-                    app.busy = Some(Busy { title: title.clone(), done: k + 1, total });
+                    if let Some(b) = &mut app.busy {
+                        b.done = k + 1;
+                    }
                     if app.batch.results.len() == total {
                         app.busy = None;
                         app.batch.running = false;
                         let bad = app.batch.results.iter().filter(|(_, r)| r.is_err()).count();
-                        app.toast(if bad == 0 { format!("All {total} files done.") } else { format!("{} done, {bad} failed.", total - bad) }, bad > 0);
+                        app.toast(if bad == 0 { format!("All {total} files done.") } else { if stop2.load(Ordering::Relaxed) { format!("Stopped: {} of {total} files done.", total - bad) } else { format!("{} done, {bad} failed.", total - bad) } }, bad > 0);
                     }
                 },
             );
@@ -821,6 +816,7 @@ impl App {
             r.overlay = None;
         }
         let ppp = self.ctx.pixels_per_point();
+        let (a2, b2) = (a.clone(), b.clone());
         self.job(
             move |_s| {
                 let da = Document::open(std::fs::read(&a).map_err(|e| e.to_string())?, "").map_err(|e| format!("{}: {e}", file_name(&a)))?;
@@ -831,6 +827,9 @@ impl App {
             },
             move |app, r| {
                 app.compare.running = false;
+                if app.compare.a.as_ref() != Some(&a2) || app.compare.b.as_ref() != Some(&b2) {
+                    return; // other files were chosen in the meantime
+                }
                 match r {
                     Ok((pages, img, share, na, nb)) => {
                         let tex = app.ctx.load_texture("compare", egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.pixels), egui::TextureOptions::LINEAR);
@@ -993,6 +992,10 @@ impl App {
                 self.run_compare(1);
             }
             "settings" => self.tab = Tab::Settings,
+            "progress" => {
+                self.start_busy("Recognising text…", 24, true);
+                self.progress_sender()("Recognising text…".into(), 9, 24);
+            }
             "about" => {
                 self.tab = Tab::Home;
                 self.about_open = true;

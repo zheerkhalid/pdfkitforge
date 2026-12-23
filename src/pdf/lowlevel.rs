@@ -293,6 +293,223 @@ pub fn fix_links(bytes: &[u8], fixes: &[LinkFix]) -> Result<Vec<u8>, String> {
     save(&mut doc)
 }
 
+/// What a form's pages need besides themselves: the default look and the
+/// fonts and other resources its fields refer to by name.
+#[derive(Default)]
+pub struct FormBasics {
+    da: Option<Object>,
+    q: Option<Object>,
+    dr: Dictionary,
+    /// The fields above the boxes (without their /Kids and /Parent), and what
+    /// each belongs to. Copying pages leaves these behind.
+    fields: BTreeMap<ObjectId, (Dictionary, Option<ObjectId>)>,
+    /// For every page the field of each of its boxes, in order.
+    pages: Vec<Vec<Option<ObjectId>>>,
+    /// Everything the look and the fields refer to.
+    objects: BTreeMap<ObjectId, Object>,
+}
+
+/// The form boxes of a page, in order.
+fn widgets(doc: &LDoc, page: ObjectId) -> Vec<ObjectId> {
+    page_annots(doc, page).iter().filter_map(|o| o.as_reference().ok()).filter(|id| doc.get_dictionary(*id).is_ok_and(is_widget)).collect()
+}
+
+fn collect_refs(doc: &LDoc, obj: &Object, out: &mut BTreeMap<ObjectId, Object>) {
+    match obj {
+        Object::Reference(id) => {
+            if !out.contains_key(id) {
+                if let Ok(o) = doc.get_object(*id) {
+                    out.insert(*id, o.clone());
+                    collect_refs(doc, o, out);
+                }
+            }
+        }
+        Object::Array(v) => v.iter().for_each(|o| collect_refs(doc, o, out)),
+        Object::Dictionary(d) => d.iter().for_each(|(_, o)| collect_refs(doc, o, out)),
+        Object::Stream(s) => s.dict.iter().for_each(|(_, o)| collect_refs(doc, o, out)),
+        _ => {}
+    }
+}
+
+/// Reads the basics of the form in a file (`None`: it has no form).
+pub fn form_basics(bytes: &[u8]) -> Result<Option<FormBasics>, String> {
+    let doc = load(bytes)?;
+    let form = doc.catalog().ok().and_then(|c| c.get(b"AcroForm").ok()).and_then(|o| doc.dereference(o).ok()).and_then(|(_, o)| o.as_dict().ok());
+    let Some(form) = form else { return Ok(None) };
+    let value = |k: &[u8]| form.get(k).ok().and_then(|o| doc.dereference(o).ok()).map(|(_, o)| o.clone());
+    let mut b = FormBasics { da: value(b"DA"), q: value(b"Q"), ..Default::default() };
+    if let Some(Object::Dictionary(dr)) = value(b"DR") {
+        for (kind, names) in dr.iter() {
+            // The lists of names are taken out of their references, so that
+            // the lists of several forms can be joined.
+            let Ok((_, names)) = doc.dereference(names) else { continue };
+            collect_refs(&doc, names, &mut b.objects);
+            b.dr.set(kind.clone(), names.clone());
+        }
+    }
+    for page in page_ids(&doc) {
+        let mut list = Vec::new();
+        for id in widgets(&doc, page) {
+            let up = |id: ObjectId| doc.get_dictionary(id).ok().and_then(|d| d.get(b"Parent").ok()).and_then(|o| o.as_reference().ok()).filter(|p| doc.get_dictionary(*p).is_ok());
+            let first = up(id);
+            list.push(first);
+            let mut next = first;
+            // Ends at a field seen before, so also in a damaged file's loop.
+            while let Some(f) = next.filter(|f| !b.fields.contains_key(f)) {
+                let mut d = doc.get_dictionary(f).cloned().unwrap_or_default();
+                d.remove(b"Kids");
+                d.remove(b"Parent");
+                collect_refs(&doc, &Object::Dictionary(d.clone()), &mut b.objects);
+                next = up(f);
+                b.fields.insert(f, (d, next));
+            }
+        }
+        b.pages.push(list);
+    }
+    Ok(Some(b))
+}
+
+fn renumber(obj: &mut Object, ids: &BTreeMap<ObjectId, ObjectId>) {
+    match obj {
+        Object::Reference(id) => match ids.get(id) {
+            Some(new) => *id = *new,
+            None => *obj = Object::Null,
+        },
+        Object::Array(v) => v.iter_mut().for_each(|o| renumber(o, ids)),
+        Object::Dictionary(d) => d.iter_mut().for_each(|(_, o)| renumber(o, ids)),
+        Object::Stream(s) => s.dict.iter_mut().for_each(|(_, o)| renumber(o, ids)),
+        _ => {}
+    }
+}
+
+/// Makes fields on copied pages into a form again: copying pages takes the
+/// boxes along but not the form that lists them, so they looked right and
+/// could not be filled in. `parts`: for each source file its form and which
+/// of its pages were taken, in order. Fields of different files with the
+/// same name are different fields, so later ones get a number.
+pub fn restore_forms(bytes: Vec<u8>, parts: &[(Option<&FormBasics>, &[usize])]) -> Result<Vec<u8>, String> {
+    if parts.iter().all(|p| p.0.is_none()) {
+        return Ok(bytes);
+    }
+    let mut doc = load(&bytes)?;
+    let pages = page_ids(&doc);
+    let mut names: HashSet<Vec<u8>> = HashSet::new();
+    let mut fields: Vec<Object> = Vec::new();
+    let mut form = Dictionary::new();
+    let mut dr = Dictionary::new();
+    let mut start = 0;
+    for (basics, taken) in parts {
+        let mine = pages[start.min(pages.len())..(start + taken.len()).min(pages.len())].to_vec();
+        start += taken.len();
+        let Some(b) = basics else { continue };
+        let ids: BTreeMap<ObjectId, ObjectId> = b.objects.keys().map(|id| (*id, doc.new_object_id())).collect();
+        let mut tops: Vec<ObjectId> = Vec::new();
+        let mut made: BTreeMap<ObjectId, ObjectId> = BTreeMap::new();
+        for (page, from) in mine.iter().zip(*taken) {
+            let boxes = widgets(&doc, *page);
+            let above = b.pages.get(*from).filter(|v| v.len() == boxes.len());
+            for (k, id) in boxes.iter().enumerate() {
+                let parent = above.and_then(|v| v[k]);
+                // The kind may be written on any level.
+                let mut kind = doc.get_dictionary(*id).ok().and_then(|d| d.get(b"FT").ok()).cloned();
+                let mut next = parent;
+                for _ in 0..32 {
+                    let Some((d, up)) = next.filter(|_| kind.is_none()).and_then(|f| b.fields.get(&f)) else { break };
+                    kind = d.get(b"FT").ok().cloned();
+                    next = *up;
+                }
+                // A signature does not hold for a copy of some pages: only
+                // its picture stays.
+                if !kind.is_some_and(|k| k.as_name().is_ok_and(|n| n != b"Sig")) {
+                    continue;
+                }
+                // Build the fields above this box, as far as not done yet.
+                let (mut child, mut next) = (*id, parent);
+                loop {
+                    let Some(old) = next else {
+                        if !tops.contains(&child) {
+                            tops.push(child);
+                        }
+                        break;
+                    };
+                    let Some((d, up)) = b.fields.get(&old) else { break };
+                    let known = made.get(&old).copied();
+                    let new = known.unwrap_or_else(|| {
+                        let mut o = Object::Dictionary(d.clone());
+                        renumber(&mut o, &ids);
+                        doc.add_object(o)
+                    });
+                    made.insert(old, new);
+                    if let Ok(c) = doc.get_dictionary_mut(child) {
+                        c.set("Parent", Object::Reference(new));
+                    }
+                    if let Ok(p) = doc.get_dictionary_mut(new) {
+                        let mut kids = p.get(b"Kids").and_then(|o| o.as_array()).cloned().unwrap_or_default();
+                        kids.push(Object::Reference(child));
+                        p.set("Kids", Object::Array(kids));
+                    }
+                    if known.is_some() {
+                        break;
+                    }
+                    (child, next) = (new, *up);
+                }
+            }
+        }
+        for top in tops {
+            let Ok(d) = doc.get_dictionary_mut(top) else { continue };
+            if let Ok(Object::String(t, _)) = d.get(b"T") {
+                let name = decode_text(t);
+                let mut unique = t.clone();
+                let mut k = 2;
+                while names.contains(&unique) {
+                    let new = text_string(&format!("{name}_{k}"));
+                    unique = new.as_str().map(|s| s.to_vec()).unwrap_or_default();
+                    d.set("T", new);
+                    k += 1;
+                }
+                names.insert(unique);
+            }
+            fields.push(Object::Reference(top));
+        }
+        // Fonts and looks. A name two forms use for different things keeps
+        // the first meaning.
+        for (id, o) in &b.objects {
+            let mut o = o.clone();
+            renumber(&mut o, &ids);
+            doc.objects.insert(ids[id], o);
+        }
+        for (kind, list) in b.dr.iter() {
+            let mut list = list.clone();
+            renumber(&mut list, &ids);
+            match (dr.get_mut(kind), list) {
+                (Ok(Object::Dictionary(have)), Object::Dictionary(more)) => {
+                    for (k, v) in more.iter() {
+                        if !have.has(k) {
+                            have.set(k.clone(), v.clone());
+                        }
+                    }
+                }
+                (Ok(_), _) => {}
+                (Err(_), list) => dr.set(kind.clone(), list),
+            }
+        }
+        for (key, v) in [("DA", &b.da), ("Q", &b.q)] {
+            if let (false, Some(v)) = (form.has(key.as_bytes()), v) {
+                form.set(key, v.clone());
+            }
+        }
+    }
+    if fields.is_empty() {
+        return Ok(bytes);
+    }
+    form.set("Fields", Object::Array(fields));
+    form.set("DR", Object::Dictionary(dr));
+    let id = doc.add_object(Object::Dictionary(form));
+    doc.catalog_mut().map_err(|e| e.to_string())?.set("AcroForm", Object::Reference(id));
+    doc.prune_objects();
+    save(&mut doc)
+}
+
 /// The document information fields shown and edited by the app.
 pub const INFO_KEYS: [&str; 8] = [
     "Title",
@@ -350,12 +567,11 @@ pub fn privacy_report(bytes: &[u8]) -> Result<PrivacyReport, String> {
         r.piece_info = cat.has(b"PieceInfo");
         if let Ok(names) = cat.get(b"Names").and_then(|n| doc.dereference(n).map(|x| x.1.clone())) {
             if let Ok(d) = names.as_dict() {
-                r.embedded_files = d.has(b"EmbeddedFiles") as usize;
-                r.javascript = d.has(b"JavaScript");
+                r.embedded_files = d.get(b"EmbeddedFiles").map(|t| count_names(&doc, t, 0)).unwrap_or(0);
             }
         }
-        r.javascript |= cat.has(b"OpenAction") && format!("{:?}", cat.get(b"OpenAction")).contains("JavaScript");
     }
+    r.javascript = doc.objects.values().any(|o| has_script(o, 0));
     for pid in page_ids(&doc) {
         if let Ok(p) = doc.get_dictionary(pid) {
             r.piece_info |= p.has(b"PieceInfo");
@@ -365,10 +581,69 @@ pub fn privacy_report(bytes: &[u8]) -> Result<PrivacyReport, String> {
             }
         }
         if let Ok(annots) = doc.get_page_annotations(pid) {
-            r.annotations_with_authors += annots.iter().filter(|a| a.has(b"T")).count();
+            // The /T of a form field is its name, not an author.
+            r.annotations_with_authors += annots.iter().filter(|a| a.has(b"T") && !is_widget(a)).count();
+            r.embedded_files += annots.iter().filter(|a| is_file_note(a)).count();
         }
     }
     Ok(r)
+}
+
+fn is_widget(d: &Dictionary) -> bool {
+    d.get(b"Subtype").and_then(|o| o.as_name()).map(|n| n == b"Widget").unwrap_or(false)
+}
+
+/// A file attached to a spot on a page.
+fn is_file_note(d: &Dictionary) -> bool {
+    d.get(b"Subtype").and_then(|o| o.as_name()).map(|n| n == b"FileAttachment").unwrap_or(false)
+}
+
+/// How many entries a name tree holds.
+fn count_names(doc: &LDoc, tree: &Object, depth: usize) -> usize {
+    let Ok((_, Object::Dictionary(d))) = doc.dereference(tree) else { return 0 };
+    let list = |k: &[u8]| match d.get(k).map(|o| doc.dereference(o)) {
+        Ok(Ok((_, Object::Array(v)))) => v.clone(),
+        _ => Vec::new(),
+    };
+    let own = list(b"Names").len() / 2;
+    if depth > 16 {
+        return own;
+    }
+    own + list(b"Kids").iter().map(|k| count_names(doc, k, depth + 1)).sum::<usize>()
+}
+
+/// Whether a dictionary is an action that runs JavaScript.
+fn is_script(d: &Dictionary) -> bool {
+    d.get(b"S").and_then(|o| o.as_name()).map(|n| n == b"JavaScript").unwrap_or(false) || d.has(b"JS")
+}
+
+fn has_script(obj: &Object, depth: usize) -> bool {
+    match obj {
+        _ if depth > 32 => false,
+        Object::Dictionary(d) => is_script(d) || d.iter().any(|(_, o)| has_script(o, depth + 1)),
+        Object::Array(v) => v.iter().any(|o| has_script(o, depth + 1)),
+        Object::Stream(s) => s.dict.iter().any(|(_, o)| has_script(o, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Empties every JavaScript action, wherever it hangs: actions are often
+/// separate objects that only a number points at.
+fn drop_scripts(obj: &mut Object, depth: usize) {
+    match obj {
+        _ if depth > 32 => {}
+        Object::Dictionary(d) => {
+            if is_script(d) {
+                *d = Dictionary::new();
+                return;
+            }
+            d.remove(b"AA");
+            d.iter_mut().for_each(|(_, o)| drop_scripts(o, depth + 1));
+        }
+        Object::Array(v) => v.iter_mut().for_each(|o| drop_scripts(o, depth + 1)),
+        Object::Stream(s) => s.dict.iter_mut().for_each(|(_, o)| drop_scripts(o, depth + 1)),
+        _ => {}
+    }
 }
 
 /// What to remove.
@@ -405,12 +680,7 @@ pub fn scrub(bytes: &[u8], what: Scrub) -> Result<Vec<u8>, String> {
         }
     }
     if what.javascript {
-        if let Ok(cat) = doc.catalog_mut() {
-            if format!("{:?}", cat.get(b"OpenAction")).contains("JavaScript") {
-                cat.remove(b"OpenAction");
-            }
-            cat.remove(b"AA");
-        }
+        doc.objects.values_mut().for_each(|o| drop_scripts(o, 0));
     }
     let names_id = doc
         .catalog()
@@ -450,26 +720,33 @@ pub fn scrub(bytes: &[u8], what: Scrub) -> Result<Vec<u8>, String> {
             if what.thumbnails {
                 p.remove(b"Thumb");
             }
-            if what.javascript {
-                p.remove(b"AA");
+            if what.embedded_files {
+                p.remove(b"AF");
+            }
+        }
+        if what.embedded_files {
+            let annots = page_annots(&doc, *pid);
+            let keep: Vec<Object> = annots.iter().filter(|a| !matches!(doc.dereference(a), Ok((_, Object::Dictionary(d))) if is_file_note(d))).cloned().collect();
+            if keep.len() != annots.len() {
+                set_page_annots(&mut doc, *pid, keep);
             }
         }
     }
-    if what.annotation_authors || what.javascript {
+    if what.embedded_files {
+        if let Ok(cat) = doc.catalog_mut() {
+            cat.remove(b"AF");
+        }
+    }
+    if what.annotation_authors {
         let ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
         for id in ids {
             if let Ok(Object::Dictionary(d)) = doc.get_object_mut(id) {
-                let is_annot = d.has(b"Subtype") && d.has(b"Rect");
-                if is_annot && what.annotation_authors {
+                // The /T of a form field is its name: without it the form
+                // can no longer be filled in.
+                if d.has(b"Subtype") && d.has(b"Rect") && !is_widget(d) {
                     d.remove(b"T");
                     d.remove(b"M");
                     d.remove(b"CreationDate");
-                }
-                if is_annot && what.javascript {
-                    d.remove(b"AA");
-                    if format!("{:?}", d.get(b"A")).contains("JavaScript") {
-                        d.remove(b"A");
-                    }
                 }
             }
         }
@@ -1161,6 +1438,44 @@ mod tests {
         assert_eq!(doc.meta("Author"), "");
         assert!(privacy_report(&clean).unwrap().info.is_empty());
         assert!(all_text(&clean).contains("Body"));
+    }
+
+    /// Scripts mostly hang on a number that points at a separate object, and
+    /// the /T of a form field is its name, not an author.
+    #[test]
+    fn scrub_finds_scripts_and_files_and_keeps_form_names() {
+        use lopdf::dictionary;
+        let _g = crate::pdfium::lock();
+        let mut l = load(&crate::demo::form_pdf_bytes("Form", &["Full name", "Notes"])).unwrap();
+        let page = page_ids(&l)[0];
+        let script = |l: &mut LDoc| l.add_object(dictionary! {"S" => "JavaScript", "JS" => text_string("app.alert(4711)")});
+        let (a, b, c) = (script(&mut l), script(&mut l), script(&mut l));
+        let go = l.add_object(dictionary! {"S" => "GoTo", "D" => vec![page.into(), "Fit".into()], "Next" => a});
+        l.catalog_mut().unwrap().set("OpenAction", Object::Reference(go));
+        let rect = || Object::Array(vec![10.into(), 10.into(), 30.into(), 30.into()]);
+        let spec = l.add_object(dictionary! {"Type" => "Filespec", "F" => text_string("budget-4712.xls")});
+        let note = l.add_object(dictionary! {"Type" => "Annot", "Subtype" => "FileAttachment", "Rect" => rect(), "FS" => spec, "T" => text_string("Jane")});
+        let link = l.add_object(dictionary! {"Type" => "Annot", "Subtype" => "Link", "Rect" => rect(), "A" => b});
+        let mut annots = page_annots(&l, page);
+        let field = annots[0].as_reference().unwrap();
+        l.get_dictionary_mut(field).unwrap().set("AA", dictionary! {"K" => c});
+        annots.extend([Object::from(note), link.into()]);
+        set_page_annots(&mut l, page, annots);
+        let input = save(&mut l).unwrap();
+        let r = privacy_report(&input).unwrap();
+        assert!(r.javascript);
+        assert_eq!((r.embedded_files, r.annotations_with_authors), (1, 1));
+
+        let all = Scrub { info_and_xmp: true, annotation_authors: true, javascript: true, embedded_files: true, thumbnails: true };
+        let out = scrub(&input, all).unwrap();
+        let dump = String::from_utf8_lossy(&raw_dump(&out)).to_string();
+        assert!(!dump.contains("4711") && !dump.contains("4712") && !dump.contains("Jane"), "{dump}");
+        let r = privacy_report(&out).unwrap();
+        assert!(!r.javascript);
+        assert_eq!((r.embedded_files, r.annotations_with_authors), (0, 0));
+        let mut d = crate::pdfium::Document::open(out, "").unwrap();
+        let f = crate::pdf::forms::fields(&mut d).into_iter().find(|f| f.name == "full_name").expect("the field keeps its name");
+        crate::pdf::forms::set_text(&mut d, 0, f.annot, "Sara").unwrap();
     }
 
     #[test]

@@ -708,6 +708,40 @@ mod tests {
     /// (CN=PDFKitForge Test Signer, password "test").
     const PFX: &[u8] = include_bytes!("testdata/test-signer.pfx");
 
+    /// Saving a signed file, or adding to it, used to rewrite it from
+    /// scratch and so to break the signatures of everybody before.
+    #[test]
+    fn opening_changing_and_saving_keeps_earlier_signatures() {
+        use crate::engine::Store;
+        let _g = lock();
+        let signer = Signer::from_pfx(PFX, "test").unwrap();
+        let plain = text_pdf(&[&["Contract text"], &["Page two"]]);
+        let compact = lowlevel::write_compact(&mut lowlevel::load(&plain).unwrap()).unwrap();
+        for input in [plain, compact, crate::demo::form_pdf_bytes("Form", &["Name", "Notes"])] {
+            let signed = sign(&input, &signer, &SignOptions::default()).unwrap();
+            let mut s = Store::default();
+            let id = s.open(signed.clone(), "", None, "signed.pdf").unwrap();
+            assert!(s.bytes(id).unwrap() == signed, "an unchanged file is saved as it was");
+            s.edit(id, Some(&[0]), |d| crate::pdf::annot::add_note(&mut d.page(0)?, 100.0, 300.0, "Seen", [255, 200, 40, 255], "A")).unwrap();
+            for round in 0..2 {
+                let out = s.bytes(id).unwrap();
+                assert!(out.starts_with(&signed), "round {round}");
+                assert!(lowlevel::load(&out).is_ok());
+                let c = check(&out);
+                assert!(c.len() == 1 && c[0].intact && !c[0].covers_whole_file, "{c:?}");
+                let d = Document::open(out, "").unwrap();
+                assert!(crate::pdf::annot::list(&d.page(0).unwrap()).iter().any(|a| a.contents == "Seen"));
+                // The same after taking the change back and doing it again.
+                assert!(s.undo(id).unwrap());
+                assert!(s.bytes(id).unwrap() == signed);
+                assert!(s.redo(id).unwrap());
+            }
+            // Signing the changed document keeps the first signature too.
+            let c = check(&sign(&s.bytes(id).unwrap(), &signer, &SignOptions::default()).unwrap());
+            assert!(c.len() == 2 && c.iter().all(|c| c.intact), "{c:?}");
+        }
+    }
+
     fn check(bytes: &[u8]) -> Vec<Check> {
         let d = Document::open(bytes.to_vec(), "").unwrap();
         verify(&d, bytes)

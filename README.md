@@ -13,7 +13,7 @@ Read, search, comment, fill in, sign, merge, split, reorder, compress, protect, 
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-13.5%20MB-E63946?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-15.4%20MB-E63946?style=for-the-badge" />
 </p>
 
 <p>
@@ -22,7 +22,7 @@ Read, search, comment, fill in, sign, merge, split, reorder, compress, protect, 
   <img alt="Signatures" src="https://img.shields.io/badge/digital%20signatures-PAdES-2BD9A0?style=flat-square" />
   <img alt="Encryption" src="https://img.shields.io/badge/encryption-AES--256-2BD9A0?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-2BD9A0?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-84%20passing-2BD9A0?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-95%20passing-2BD9A0?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-E63946?style=flat-square" />
 </p>
 
@@ -40,7 +40,7 @@ Read, search, comment, fill in, sign, merge, split, reorder, compress, protect, 
 ---
 
 > [!NOTE]
-> **First release.** Everything was tested on PDFs that PDFKitForge's own tests generate (invented companies and people, English, Kurdish and Arabic text, forms, encrypted and deliberately damaged files). Digital signatures were checked with OpenSSL, encryption by reopening with the password, redaction by extracting the text again, rendering the redacted areas and scanning every decoded stream of the saved file. **Not tested yet:** printing on a real printer, the installer itself, Office conversion on a PC with Office or LibreOffice, and very large or unusual PDFs from the wild. Keep a copy of important files until you trust it.
+> Everything was tested on PDFs that PDFKitForge's own tests generate (invented companies and people, English, Kurdish and Arabic text, forms, encrypted and deliberately damaged files). Digital signatures were checked with OpenSSL, encryption by reopening with the password, redaction by extracting the text again, rendering the redacted areas and scanning every decoded stream of the saved file. **Not tested yet:** printing on a real printer, the installer itself, Office conversion on a PC with Office or LibreOffice, and very large or unusual PDFs from the wild. Keep a copy of important files until you trust it.
 
 ## ✨ Features
 
@@ -82,11 +82,12 @@ Read, search, comment, fill in, sign, merge, split, reorder, compress, protect, 
 <td valign="top">
 
 ### ✍️ Fill and sign
-- Fill in form fields: text, check boxes, radio buttons, lists
+- Fill in form fields: text, check boxes, radio buttons, lists; forms **stay fillable** when merged, split or extracted
 - **Flatten** forms and comments
 - Your signature: **draw**, **type** (handwriting fonts) or a **picture**, saved for next time
 - **Digital signatures (PAdES)** with a certificate from Windows or a `.pfx` file, visible or invisible
 - **Check signatures**: intact, covers the whole file, trusted by Windows
+- Comments and form entries added to a signed file **keep earlier signatures valid**
 
 </td>
 </tr>
@@ -162,7 +163,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/pdfkitforge/
 |---|---|
 | `PDFKitForge-Setup.exe` | Installer with shortcuts, the optional Explorer menu, an optional "Open with" entry for PDFs, and an uninstaller |
 | `PDFKitForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `PDFKitForge.exe` | The bare 13.2 MB EXE |
+| `PDFKitForge.exe` | The bare 15.4 MB EXE |
 
 PDFKitForge works without administrator rights and needs nothing else installed. Settings, recent files and saved signatures are kept in `%LOCALAPPDATA%\PDFKitForge`. The installer never makes PDFKitForge your default PDF program; Windows lets you choose that yourself.
 
@@ -172,7 +173,8 @@ PDFKitForge works without administrator rights and needs nothing else installed.
 - **Office to PDF** needs Microsoft Office or LibreOffice. Without them, print from any program to *Microsoft Print to PDF*.
 - **Editing existing text** in a PDF is not offered: you can add text, white it out or redact it, but not retype a paragraph that is already there.
 - **Redaction** removes everything under the marks from the file: every character whose letter touches a mark, the parts of drawings inside it (text drawn as outlines, lines, shapes, backgrounds are cut at its edge), picture pixels (transparency masks included), and content inside form XObjects. Comments, links and form fields touching a mark are deleted with their values. Text marked by searching is also replaced in the document properties, XMP, bookmarks and comments. The file is rewritten as one clean revision (no earlier versions, thumbnails or private application data), any password is removed from that copy, and it checks afterwards that no text is left under the marks and refuses to save if it finds any. Gradient fills (shadings) only partly inside a mark are kept under the box, since they hold no detail of their own.
-- **Digital signatures** are added as a signed copy. A time stamp from a time-stamp server is not added, and long-term validation data is not embedded. Checking tells you whether the file changed since signing and whether Windows trusts the certificate.
+- **Digital signatures** are added as a signed copy. A time stamp from a time-stamp server is not added, and long-term validation data is not embedded. Checking tells you whether the file changed since signing and whether Windows trusts the certificate. Compressing, redacting, changing the properties or the password rewrites the file, which ends earlier signatures; PDFKitForge tells you.
+- **Forms** stay fillable after merging, extracting and splitting, but not on pages added with *Insert file*: there the fields only keep their look.
 - **White-out** only covers content; use Redact when something must really be gone.
 - **Permissions** (no printing, no copying) are honoured by most programs but are not real protection; only the password to open encrypts the content.
 - Printing goes through the normal Windows print dialog (page ranges, copies, any printer, including *Microsoft Print to PDF*).
@@ -209,7 +211,7 @@ How it is made:
 
 - **[PDFium](https://pdfium.googlesource.com/pdfium/)** (BSD-3-Clause / Apache-2.0) draws pages, extracts text, fills forms and edits page content. The library is packed into the EXE and unpacked to `%LOCALAPPDATA%\PDFKitForge\runtime` on first start.
 - **[lopdf](https://crates.io/crates/lopdf)** handles the file structure: encryption (AES-256, revision 6), redaction checks, hidden-information removal, compression and incremental saves for signatures.
-- Text is shaped with **rustybuzz** and drawn as outlines with an invisible text layer, so added Kurdish and Arabic text looks right and is still searchable.
+- Text is shaped with **harfrust** and drawn as outlines with an invisible text layer, so added Kurdish and Arabic text looks right and is still searchable.
 - Signatures use the Windows CryptoAPI (CMS, detached, `ETSI.CAdES.detached`); OCR uses `Windows.Media.Ocr`; printing uses the Windows print dialog.
 - The icon is drawn in code at build time; the C runtime is linked statically. Third-party licences are in [`NOTICE`](NOTICE).
 

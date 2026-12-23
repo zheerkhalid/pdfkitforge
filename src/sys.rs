@@ -55,6 +55,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `name<suffix>.ext` in `dir`, not overwriting anything.
+pub fn free_name(dir: &Path, stem: &str, suffix: &str, ext: &str) -> std::path::PathBuf {
+    let mut p = dir.join(format!("{stem}{suffix}.{ext}"));
+    let mut k = 2;
+    while p.exists() {
+        p = dir.join(format!("{stem}{suffix} ({k}).{ext}"));
+        k += 1;
+    }
+    p
+}
+
 /// NUL-terminated UTF-16 copy of a string.
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

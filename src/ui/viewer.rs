@@ -2,7 +2,7 @@
 //! (pages, bookmarks, search, comments, signatures), the page canvas, the
 //! page organiser and the full-screen presentation.
 
-use super::app::{App, Busy};
+use super::app::App;
 use super::dialogs::Dialog;
 use super::doc::{self, Action, DocView, Fit, SideTab, Tool};
 use super::theme::{pal, pal_ctx, regular, semibold, Icon};
@@ -139,11 +139,8 @@ impl App {
                 let App { docs, textures, frame_no, active, .. } = self;
                 let d = &mut docs[*active];
                 actions = doc::canvas(ui, d, textures, *frame_no, night, &mut wanted, &mut previews, modal);
-                if let Some(fe) = &d.field_edit {
-                    let _ = fe;
-                }
+                self.field_editor(ui);
             }
-            self.field_editor(ui);
         });
         let mut all = previews;
         all.extend(wanted);
@@ -532,7 +529,9 @@ impl App {
                 if d.sum.signatures > 0 {
                     widgets::badge(ui, &Icon::CERT.with(&format!("Signed ({})", d.sum.signatures)), p.ok);
                 }
-                let path = d.sum.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "New document (not saved yet)".into());
+                // Demo pictures get published: no folder names of this PC.
+                let shown = |p: &std::path::PathBuf| if d.demo_file { format!("Demo\\{}", d.sum.name) } else { p.display().to_string() };
+                let path = d.sum.path.as_ref().map(shown).unwrap_or_else(|| "New document (not saved yet)".into());
                 let room = ui.available_rect_before_wrap();
                 let w = ui.painter().layout_no_wrap(path.clone(), regular(12.0), p.faint).size().x.min(room.width() - 12.0).max(0.0);
                 let r = Rect::from_min_max(pos2(room.right() - w, room.top()), room.max);
@@ -1060,7 +1059,7 @@ impl App {
         self.job(
             move |s| {
                 let d = s.get(id)?;
-                let bytes = d.doc.save(false)?;
+                let bytes = s.bytes(id)?;
                 // Check against the bytes as saved (an unchanged file keeps its bytes).
                 let bytes = match &d.path {
                     Some(p) if !d.dirty => std::fs::read(p).unwrap_or(bytes),
@@ -1229,9 +1228,11 @@ impl App {
                     }
                 }
             },
-            Action::FieldClick { page, field } => match field.kind {
+            Action::FieldClick { page, field } => {
+                self.commit_field(i);
+                match field.kind {
                 FieldKind::Text => {
-                    self.docs[i].field_edit = Some(doc::FieldEdit { page, annot: field.annot, text: field.value.clone(), rect: field.rect, multiline: field.multiline, focus: true });
+                    self.docs[i].field_edit = Some(doc::FieldEdit { page, annot: field.annot, name: field.name.clone(), text: field.value.clone(), before: field.value.clone(), rect: field.rect, multiline: field.multiline, focus: true });
                 }
                 FieldKind::CheckBox | FieldKind::Radio => {
                     self.edit(id, Some(vec![page]), "", move |doc| {
@@ -1246,7 +1247,8 @@ impl App {
                     self.open_dialog("digsign");
                 }
                 _ => {}
-            },
+                }
+            }
         }
     }
 
@@ -1288,13 +1290,7 @@ impl App {
         if cancel {
             self.docs[i].field_edit = None;
         } else if commit {
-            let fe = self.docs[i].field_edit.take().unwrap();
-            let id = self.docs[i].id;
-            let old = self.docs[i].page_data(fe.page).and_then(|d| d.fields.iter().find(|f| f.annot == fe.annot).map(|f| f.value.clone()));
-            if old.as_deref() != Some(fe.text.as_str()) {
-                let (page, annot, text) = (fe.page, fe.annot, fe.text.clone());
-                self.edit(id, Some(vec![page]), "", move |doc| pdf::forms::set_text(doc, page, annot, &text));
-            }
+            self.commit_field(i);
         }
     }
 
@@ -1405,6 +1401,7 @@ impl App {
     }
 
     fn extract_pages(&mut self, pages: Vec<usize>) {
+        self.commit_field(self.active);
         let i = self.active;
         let id = self.docs[i].id;
         let base = std::path::Path::new(&self.docs[i].sum.name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -1416,7 +1413,7 @@ impl App {
             });
             return;
         }
-        let Some(path) = self.ask_save_path(&name, "pdf") else { return };
+        let Some(path) = self.ask_save_path(&name, "pdf", None) else { return };
         self.job(
             move |s| {
                 let b = pdf::organize::extract(&s.get(id)?.doc, &pages)?;
@@ -1633,6 +1630,7 @@ impl App {
     }
 
     pub fn print_current(&mut self) {
+        self.commit_field(self.active);
         let Some(d) = self.current() else { return };
         if self.demo {
             self.toast("Demo: printing is switched off.", false);
@@ -1648,7 +1646,7 @@ impl App {
             }
         };
         let total = job.pages.len() * job.copies as usize;
-        self.busy = Some(Busy { title: "Printing…".into(), done: 0, total });
+        let stop = self.start_busy("Printing…", total, true);
         let progress = self.progress_sender();
         let job = SendJob(job);
         self.job(
@@ -1657,7 +1655,7 @@ impl App {
                 let doc = &s.get(id)?.doc;
                 pdf::print::print(doc, &job.0, &title, pdf::print::Fit::ShrinkOnly, false, |done, total| {
                     progress("Printing…".into(), done, total);
-                    true
+                    !stop.load(std::sync::atomic::Ordering::Relaxed)
                 })
             },
             |app, r| {

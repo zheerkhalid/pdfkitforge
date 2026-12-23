@@ -2,7 +2,7 @@
 //! (watermark, header and footer, compress, security, hidden information,
 //! convert, OCR, split, properties, digital signatures, redaction).
 
-use super::app::{App, Busy, Tab};
+use super::app::{App, Tab};
 use super::doc::Tool;
 use super::theme::{pal, pal_ctx, semibold, Icon};
 use super::{bidi, widgets};
@@ -12,6 +12,7 @@ use crate::pdfium::PdfRect;
 use crate::settings::SavedSignature;
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SigTab {
@@ -86,6 +87,16 @@ impl Dialog {
 
 fn title(ui: &mut Ui, t: &str, sub: &str) {
     widgets::dialog_title(ui, t, sub);
+}
+
+/// Keeps the cursor in a one-line field and says whether Enter was pressed.
+/// Enter takes the focus away, so it must be looked at before asking for it.
+fn focus_and_enter(ui: &Ui, r: &egui::Response) -> bool {
+    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if !r.has_focus() {
+        r.request_focus();
+    }
+    enter
 }
 
 /// Multi-line text entry; right-to-left text gets a shaped preview.
@@ -163,6 +174,7 @@ impl App {
         if needs_doc {
             self.tab = Tab::Viewer;
         }
+        self.commit_field(self.active);
         let Some(d) = self.current() else {
             match name {
                 "merge" => self.tab = Tab::Merge,
@@ -289,16 +301,19 @@ impl App {
         };
         let Some(files) = rfd::FileDialog::new().add_filter("Documents", &pdf::convert::OFFICE_EXTS).pick_files() else { return };
         let total = files.len();
-        self.busy = Some(Busy { title: format!("Converting with {}…", conv.name()), done: 0, total });
+        let stop = self.start_busy(format!("Converting with {}…", conv.name()), total, true);
         let progress = self.progress_sender();
         let name = conv.name();
         self.spawn(
             move || {
                 let mut out = Vec::new();
                 for (k, f) in files.iter().enumerate() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     progress(format!("Converting with {name}…"), k, total);
                     let tmp = std::env::temp_dir().join(format!("pkf-office-{}-{k}.pdf", std::process::id()));
-                    let r = pdf::convert::office_to_pdf(&conv, f, &tmp).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
+                    let r = pdf::convert::office_to_pdf(&conv, f, &tmp, &stop).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()));
                     let _ = std::fs::remove_file(&tmp);
                     out.push((f.clone(), r));
                 }
@@ -321,11 +336,19 @@ impl App {
         let Some(mut dlg) = self.dialog.take() else { return };
         let p = pal_ctx(ctx);
         let mut keep = true;
+        let mut dismissed = false;
         let modal = egui::Modal::new(egui::Id::new("dialog")).frame(widgets::modal_frame(&p)).show(ctx, |ui| {
             keep = self.dialog_body(ui, &mut dlg);
         });
-        if modal.should_close() && dlg.closable() {
+        // Not while the question is being answered in this very frame.
+        if keep && modal.should_close() && dlg.closable() {
             keep = false;
+            dismissed = true;
+        }
+        if dismissed {
+            self.dialog = Some(dlg);
+            self.dismiss_dialog();
+            return;
         }
         if keep && self.dialog.is_none() {
             self.dialog = Some(dlg);
@@ -345,12 +368,11 @@ impl App {
                 widgets::para(ui, "This PDF is protected. Type its password to open it.");
                 ui.add_space(6.0);
                 let r = ui.add(egui::TextEdit::singleline(pw).password(true).desired_width(f32::INFINITY).hint_text("Password"));
-                r.request_focus();
+                let mut go = focus_and_enter(ui, &r);
                 if *wrong {
                     ui.label(RichText::new("That password did not open the file.").color(p.danger).size(12.5));
                 }
                 ui.add_space(10.0);
-                let mut go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let mut close = false;
                 widgets::button_row(ui, |ui| {
                     if widgets::primary_button(ui, "Open", !pw.is_empty()).clicked() {
@@ -362,8 +384,11 @@ impl App {
                 });
                 if go && !pw.is_empty() {
                     let (path, pw) = (path.clone(), pw.clone());
-                    self.open_with_password(path, pw);
+                    self.open_path(path, pw);
                     return false;
+                }
+                if close {
+                    self.after_open = None;
                 }
                 !close
             }
@@ -379,7 +404,10 @@ impl App {
                         if let Some(idx) = self.docs.iter().position(|d| d.id == id) {
                             let target = match &self.docs[idx].sum.path {
                                 Some(p) => Some(p.clone()),
-                                None => self.ask_save_path(&self.docs[idx].sum.name, "pdf"),
+                                None => {
+                                    let name = self.docs[idx].sum.name.clone();
+                                    self.ask_save_path(&name, "pdf", Some(id))
+                                }
                             };
                             if let Some(path) = target {
                                 self.save_to(id, path, true);
@@ -448,7 +476,7 @@ impl App {
                         }),
                         1 => self.edit(id, Some(vec![page]), "", move |doc| {
                             let mut p = doc.page(page)?;
-                            pdf::annot::add_text_box(&mut p, at.0, at.1, &text, 12.0, color, Some([255, 255, 230, 255]), &author).map(|_| ())
+                            pdf::annot::add_text_box(&mut p, at.0, at.1, &text, 12.0, color, Some(pdf::annot::BOX_PAPER), &author).map(|_| ())
                         }),
                         _ => {
                             let st = pdf::TextStyle { size: self.text_size, color, style: self.text_style, align: pdf::textdraw::Align::Auto, angle: 0.0 };
@@ -576,11 +604,10 @@ impl App {
                 ui.set_width(420.0);
                 title(ui, "Mark text for redaction", "Every place the text appears is marked. You can check the marks before applying.");
                 let r = widgets::text_field(ui, text, "Text to remove, for example a name or number", 372.0);
-                r.request_focus();
+                let mut go = focus_and_enter(ui, &r);
                 widgets::checkbox(ui, whole_word, "Whole words only");
                 ui.add_space(10.0);
                 let mut out = true;
-                let mut go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 widgets::button_row(ui, |ui| {
                     if widgets::primary_button(ui, "Mark all", !text.trim().is_empty()).clicked() {
                         go = true;
@@ -635,8 +662,7 @@ impl App {
                 widgets::button_row(ui, |ui| {
                     if widgets::primary_button(ui, "Remove for good", n > 0).clicked() {
                         let marks = self.docs[i].marks.clone();
-                        let terms = std::mem::take(&mut self.docs[i].redact_terms);
-                        self.docs[i].marks.clear();
+                        let terms = self.docs[i].redact_terms.clone();
                         self.transform(id, "Removing the marked content…", move |bytes| {
                             let (out, rep) = pdf::redact::redact_with_terms(bytes, "", &marks, fill, &terms)?;
                             if rep.leaks > 0 {
@@ -1232,60 +1258,6 @@ impl App {
         }
     }
 
-    fn open_with_password(&mut self, path: PathBuf, pw: String) {
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        self.opening += 1;
-        let p2 = path.clone();
-        let pw2 = pw.clone();
-        self.job(
-            move |s| {
-                let bytes = std::fs::read(&p2).map_err(|e| Err(e.to_string()))?;
-                match s.open(bytes, &pw2, Some(p2.clone()), &name) {
-                    Ok(id) => s.summary(id).ok_or(Err("closed".to_string())),
-                    Err(crate::pdfium::OpenError::Password) => Err(Ok(())),
-                    Err(e) => Err(Err(e.to_string())),
-                }
-            },
-            move |app, r: Result<crate::engine::Summary, Result<(), String>>| {
-                app.opening -= 1;
-                match r {
-                    Ok(sum) => {
-                        app.settings.touch_recent(&path, 0, sum.pages.len());
-                        app.add_doc(sum);
-                    }
-                    Err(Ok(())) => app.dialog = Some(Dialog::Password { path, pw: String::new(), wrong: true }),
-                    Err(Err(e)) => app.toast(e, true),
-                }
-            },
-        );
-    }
-
-    /// Like `transform`, for results that open with a password.
-    pub fn transform_pw(&mut self, id: DocId, title: &str, password: String, f: impl FnOnce(Vec<u8>) -> Result<(Vec<u8>, String), String> + Send + 'static) {
-        self.busy = Some(Busy { title: title.to_string(), done: 0, total: 0 });
-        self.job(
-            move |s| {
-                let r = (|| {
-                    let bytes = s.plain_bytes(id)?;
-                    let (out, msg) = pdf::guarded("Working", || f(bytes))?;
-                    s.replace(id, out, &password)?;
-                    Ok::<String, String>(msg)
-                })();
-                (r, s.summary(id))
-            },
-            move |app, (r, sum)| {
-                app.busy = None;
-                if let Some(sum) = sum {
-                    app.update_summary(sum);
-                }
-                match r {
-                    Ok(msg) => app.toast(msg, false),
-                    Err(e) => app.toast(e, true),
-                }
-            },
-        );
-    }
-
     fn run_convert(&mut self, id: DocId, kind: usize, dpi: u32, quality: u8, pages: Vec<usize>) {
         let name = self.docs.iter().find(|d| d.id == id).map(|d| d.sum.name.clone()).unwrap_or_default();
         let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "page".into());
@@ -1294,7 +1266,7 @@ impl App {
             return;
         }
         if kind == 2 {
-            let Some(path) = self.ask_save_path(&name, "txt") else { return };
+            let Some(path) = self.ask_save_path(&name, "txt", None) else { return };
             self.job(
                 move |s| {
                     let t = pdf::convert::to_text(&s.get(id)?.doc, &pages)?;
@@ -1311,13 +1283,16 @@ impl App {
         }
         let Some(dir) = self.ask_folder() else { return };
         let total = pages.len();
-        self.busy = Some(Busy { title: "Saving pictures…".into(), done: 0, total });
+        let stop = self.start_busy("Saving pictures…", total, true);
         let progress = self.progress_sender();
         let fmt = if kind == 0 { pdf::convert::ImageFormat::Png } else { pdf::convert::ImageFormat::Jpeg };
         self.job(
             move |s| {
                 let doc = &s.get(id)?.doc;
-                pdf::convert::to_images(doc, &pages, dpi as f32, fmt, quality, &dir, &stem, |d, t| progress("Saving pictures…".into(), d, t)).map(|f| (f.len(), dir))
+                pdf::convert::to_images(doc, &pages, dpi as f32, fmt, quality, &dir, &stem, |d, t| {
+                    progress("Saving pictures…".into(), d, t);
+                    !stop.load(Ordering::Relaxed)
+                }).map(|f| (f.len(), dir))
             },
             |app, r| {
                 app.busy = None;
@@ -1334,7 +1309,7 @@ impl App {
 
     fn run_ocr(&mut self, id: DocId, lang: String, pages: Vec<usize>, skip_text: bool) {
         let total = pages.len();
-        self.busy = Some(Busy { title: "Recognising text…".into(), done: 0, total });
+        let stop = self.start_busy("Recognising text…", total, true);
         let progress = self.progress_sender();
         let pv = pages.clone();
         self.job(
@@ -1345,6 +1320,9 @@ impl App {
                     let mut done_pages = 0;
                     for (k, &p) in pages.iter().enumerate() {
                         progress("Recognising text…".into(), k, total);
+                        if stop.load(Ordering::Relaxed) {
+                            return Err("Stopped. The document was not changed.".into());
+                        }
                         if skip_text && pdf::ocr::has_text(doc, p) {
                             continue;
                         }
@@ -1377,22 +1355,26 @@ impl App {
         let Some(dir) = self.ask_folder() else { return };
         let name = self.docs.iter().find(|d| d.id == id).map(|d| d.sum.name.clone()).unwrap_or_default();
         let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "part".into());
+        self.start_busy("Splitting…", 0, false);
         self.job(
             move |s| {
                 let parts = pdf::organize::split(&s.get(id)?.doc, &mode)?;
                 let n = parts.len();
                 for part in parts {
-                    let path = dir.join(format!("{stem} - {}.pdf", part.suffix));
+                    let path = crate::sys::free_name(&dir, &stem, &format!(" - {}", part.suffix), "pdf");
                     App::write_file(&path, &part.bytes)?;
                 }
                 Ok::<_, String>((n, dir))
             },
-            |app, r| match r {
-                Ok((n, dir)) => {
-                    app.toast(format!("{n} files saved in {}", dir.display()), false);
-                    let _ = crate::sys::open(&dir.to_string_lossy());
+            |app, r| {
+                app.busy = None;
+                match r {
+                    Ok((n, dir)) => {
+                        app.toast(format!("{n} files saved in {}", dir.display()), false);
+                        let _ = crate::sys::open(&dir.to_string_lossy());
+                    }
+                    Err(e) => app.toast(e, true),
                 }
-                Err(e) => app.toast(e, true),
             },
         );
     }
@@ -1640,12 +1622,12 @@ impl App {
             };
             let opts = digsig::SignOptions { place, reason: s.reason.clone(), location: s.location.clone(), contact: String::new() };
             let stem = std::path::Path::new(&name).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            let target = if self.demo { None } else { self.ask_save_path(&format!("{stem} (signed).pdf"), "pdf") };
+            let target = if self.demo { None } else { self.ask_save_path(&format!("{stem} (signed).pdf"), "pdf", None) };
             if target.is_none() && !self.demo {
                 return true;
             }
             let signer = SendSigner(signer);
-            self.busy = Some(Busy { title: "Signing…".into(), done: 0, total: 0 });
+            self.start_busy("Signing…", 0, false);
             self.job(
                 move |st| {
                     let signer = signer;
@@ -1683,4 +1665,34 @@ unsafe impl Send for SendSigner {}
 #[allow(dead_code)]
 fn _rect(r: Rect) -> Rect {
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_works_in_the_password_field() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut enter = false;
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut text).password(true));
+                    enter = focus_and_enter(ui, &r);
+                });
+            });
+            enter
+        };
+        assert!(!frame(vec![]));
+        assert!(!frame(vec![egui::Event::Text("secret".into())]));
+        let key = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        assert!(frame(vec![key(true)]));
+        assert!(!frame(vec![key(false)]));
+        // The field still has the cursor for another try.
+        assert!(!frame(vec![egui::Event::Text("2".into())]));
+        assert!(frame(vec![key(true)]));
+        assert_eq!(text, "secret2");
+    }
 }

@@ -28,8 +28,48 @@ pub struct OpenDoc {
     pub dirty: bool,
     /// One number per page; it changes when the page changes.
     pub page_versions: Vec<u64>,
-    undo: Vec<Vec<u8>>,
-    redo: Vec<Vec<u8>>,
+    /// Nothing was changed since these bytes were read: they can be written
+    /// out again exactly as they are.
+    pristine: bool,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+}
+
+/// An earlier or later state of a document, with the password that opens it.
+struct Step {
+    bytes: Vec<u8>,
+    password: String,
+}
+
+impl OpenDoc {
+    /// The document as a file. An unchanged document gives the very bytes it
+    /// was read from, and changes to a signed one are added at the end:
+    /// rewriting either would break its digital signatures.
+    fn current(&self) -> Result<Vec<u8>, String> {
+        if self.pristine && !self.doc.source().is_empty() {
+            return Ok(self.doc.source().to_vec());
+        }
+        if !self.doc.signatures().is_empty() {
+            if let Ok(b) = self.doc.save_added() {
+                if Document::open(b.clone(), &self.password).is_ok_and(|d| d.page_count() == self.doc.page_count()) {
+                    return Ok(b);
+                }
+            }
+        }
+        self.doc.save(false)
+    }
+
+    fn step(&self) -> Result<Step, String> {
+        Ok(Step { bytes: self.current()?, password: self.password.clone() })
+    }
+
+    /// Goes to another state. If that fails, everything stays as it is.
+    fn go_to(&mut self, s: &Step) -> Result<(), String> {
+        self.doc = reopen(s.bytes.clone(), &s.password)?;
+        self.password = s.password.clone();
+        self.pristine = true;
+        Ok(())
+    }
 }
 
 /// What the window knows about a document.
@@ -107,7 +147,7 @@ impl Store {
         let v = self.bump();
         self.docs.insert(
             id,
-            OpenDoc { doc, path, name: name.to_string(), password: password.to_string(), dirty: false, page_versions: vec![v; n], undo: Vec::new(), redo: Vec::new() },
+            OpenDoc { doc, path, name: name.to_string(), password: password.to_string(), dirty: false, page_versions: vec![v; n], pristine: true, undo: Vec::new(), redo: Vec::new() },
         );
         Ok(id)
     }
@@ -126,7 +166,7 @@ impl Store {
 
     /// The current bytes of a document (password protection kept).
     pub fn bytes(&self, id: DocId) -> Result<Vec<u8>, String> {
-        self.get(id)?.doc.save(false)
+        self.get(id)?.current()
     }
 
     /// The current bytes without password protection (for byte-level work).
@@ -152,10 +192,10 @@ impl Store {
         }
     }
 
-    fn push_undo(d: &mut OpenDoc, snapshot: Vec<u8>) {
+    fn push_undo(d: &mut OpenDoc, snapshot: Step) {
         d.undo.push(snapshot);
         d.redo.clear();
-        while d.undo.len() > UNDO_STEPS || (d.undo.len() > 1 && d.undo.iter().map(|b| b.len()).sum::<usize>() > UNDO_BYTES) {
+        while d.undo.len() > UNDO_STEPS || (d.undo.len() > 1 && d.undo.iter().map(|s| s.bytes.len()).sum::<usize>() > UNDO_BYTES) {
             d.undo.remove(0);
         }
     }
@@ -165,17 +205,18 @@ impl Store {
     /// document is put back as it was.
     pub fn edit<T>(&mut self, id: DocId, pages: Option<&[usize]>, f: impl FnOnce(&mut Document) -> Result<T, String>) -> Result<T, String> {
         let d = self.get_mut(id)?;
-        let snapshot = d.doc.save(false)?;
+        let snapshot = d.step()?;
         let r = crate::pdf::guarded("Changing the document", || f(&mut d.doc));
         match r {
             Ok(v) => {
+                d.pristine = false;
                 Self::push_undo(d, snapshot);
                 self.mark_changed(id, pages);
                 Ok(v)
             }
             Err(e) => {
-                d.doc = reopen(snapshot, &d.password)?;
-                self.mark_changed(id, None);
+                // Back to the state before, which is not a change.
+                d.go_to(&snapshot)?;
                 Err(e)
             }
         }
@@ -184,27 +225,20 @@ impl Store {
     /// Replaces the whole document with new bytes (with an undo step).
     pub fn replace(&mut self, id: DocId, bytes: Vec<u8>, password: &str) -> Result<(), String> {
         let d = self.get_mut(id)?;
-        let snapshot = d.doc.save(false)?;
-        let old_pw = d.password.clone();
-        let doc = reopen(bytes, password)?;
-        d.doc = doc;
-        d.password = password.to_string();
-        // An undo step must reopen with the password it had.
-        if old_pw == d.password {
-            Self::push_undo(d, snapshot);
-        } else {
-            d.undo.clear();
-            d.redo.clear();
-        }
+        let snapshot = d.step()?;
+        d.go_to(&Step { bytes, password: password.to_string() })?;
+        Self::push_undo(d, snapshot);
         self.mark_changed(id, None);
         Ok(())
     }
 
     pub fn undo(&mut self, id: DocId) -> Result<bool, String> {
         let d = self.get_mut(id)?;
-        let Some(prev) = d.undo.pop() else { return Ok(false) };
-        let now = d.doc.save(false)?;
-        d.doc = reopen(prev, &d.password)?;
+        let Some(prev) = d.undo.last() else { return Ok(false) };
+        let now = d.step()?;
+        let prev = Step { bytes: prev.bytes.clone(), password: prev.password.clone() };
+        d.go_to(&prev)?;
+        d.undo.pop();
         d.redo.push(now);
         self.mark_changed(id, None);
         Ok(true)
@@ -212,9 +246,11 @@ impl Store {
 
     pub fn redo(&mut self, id: DocId) -> Result<bool, String> {
         let d = self.get_mut(id)?;
-        let Some(next) = d.redo.pop() else { return Ok(false) };
-        let now = d.doc.save(false)?;
-        d.doc = reopen(next, &d.password)?;
+        let Some(next) = d.redo.last() else { return Ok(false) };
+        let now = d.step()?;
+        let next = Step { bytes: next.bytes.clone(), password: next.password.clone() };
+        d.go_to(&next)?;
+        d.redo.pop();
         d.undo.push(now);
         self.mark_changed(id, None);
         Ok(true)
@@ -454,12 +490,17 @@ mod tests {
         assert!(s.summary(id).unwrap().dirty);
         s.edit(id, None, |d| crate::pdf::organize::delete(d, &[0])).unwrap();
         assert_eq!(s.get(id).unwrap().doc.page_count(), 2);
+        s.saved(id, PathBuf::from("t.pdf"));
         let r: Result<(), String> = s.edit(id, None, |d| {
             crate::pdf::organize::delete(d, &[0])?;
             Err("boom".into())
         });
         assert!(r.is_err());
         assert_eq!(s.get(id).unwrap().doc.page_count(), 2, "failed edit is rolled back");
+        assert!(!s.summary(id).unwrap().dirty, "nothing changed, so nothing to save");
+        // Bytes that cannot be opened leave the document as it is.
+        assert!(s.replace(id, b"not a pdf".to_vec(), "").is_err());
+        assert_eq!(s.get(id).unwrap().doc.page_count(), 2);
         assert!(s.undo(id).unwrap());
         assert_eq!(s.get(id).unwrap().doc.page_count(), 3);
         assert!(s.redo(id).unwrap());
@@ -474,6 +515,24 @@ mod tests {
         let img = render_tile(&s, key).unwrap();
         assert_eq!(img.width, 306);
         assert!(img.pixels[0] < 60, "night mode makes white dark");
+    }
+
+    /// Undo after setting or removing a password.
+    #[test]
+    fn undo_crosses_a_password_change() {
+        let _g = pdfium::lock();
+        let mut s = Store::default();
+        let id = s.open(text_pdf(&[&["A"], &["B"]]), "", None, "t.pdf").unwrap();
+        let locked = crate::pdf::security::protect(&s.plain_bytes(id).unwrap(), "pw", "", Default::default()).unwrap();
+        s.replace(id, locked, "pw").unwrap();
+        s.edit(id, None, |d| crate::pdf::organize::delete(d, &[0])).unwrap();
+        for _ in 0..2 {
+            assert!(Document::open(s.bytes(id).unwrap(), "").is_err());
+            assert!(s.undo(id).unwrap() && s.undo(id).unwrap());
+            assert!(!s.summary(id).unwrap().encrypted);
+            assert!(s.redo(id).unwrap() && s.redo(id).unwrap());
+            assert_eq!(s.get(id).unwrap().doc.page_count(), 1);
+        }
     }
 
     /// A 2000-page file opens, summarises, searches and renders a thumbnail
